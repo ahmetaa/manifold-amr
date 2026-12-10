@@ -4,6 +4,10 @@ version = "0.5.0"
 description = "Manifold-AMR: Manifold-Localized, C2-Smooth Recursive Refinement & Unbiased Active Collocation for Multi-Scale Neural Networks"
 readme = "README.md"
 license = { file = "LICENSE" }
+authors = [
+    { name = "Ahmet A. Akın", email = "ahmetaa@gmail.com" },
+    { name = "Mehmet D. Akın", email = "mdakin@gmail.com" },
+]
 requires-python = ">=3.12"
 dependencies = [
     "torch>=2.5.0",

@@ -89,3 +89,18 @@ uv run python -u experiments/08_component_ablations.py
 | [`src/manifold_amr/`](src/manifold_amr/) | Core PyTorch package (`NeuralAMRNet`, `NeuralAMRHead`, `LocalizedZoomGate`, `compute_mis_weights`, `ConflictMonitor`). |
 | [`experiments/`](experiments/) | Reproducible benchmark scripts (`01`–`08`) and figure generators. |
 | [`tests/`](tests/) | Unit tests covering $C^2$ continuity, zero-jump splits, MIS unbiasedness, and ROI-safe `CUDAGraph` dispatch. |
+
+## Acknowledgments
+
+Developed in agentic pair-programming collaboration with [**Google Antigravity**](https://antigravity.google) powered by **Gemini** across architectural simplification, cloud GPU benchmarking, pedagogical documentation, and manuscript preparation.
+
+## Citation
+
+```bibtex
+@article{akin2026manifoldamr,
+  title   = {Manifold-Localized Neural AMR: $C^2$ Level-Set Error Gating for Conditional Compute and Unbiased Active Physics Learning},
+  author  = {Ak{\i}n, Ahmet A. and Ak{\i}n, Mehmet D.},
+  year    = {2026},
+  url     = {https://github.com/ahmetaa/manifold-amr}
+}
+```

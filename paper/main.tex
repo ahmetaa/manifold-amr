@@ -27,8 +27,15 @@
 \title{Manifold-Localized Neural AMR:\\$C^2$ Level-Set Error Gating for Conditional Compute\\and Unbiased Active Physics Learning}
 
 \author{%
-  \textbf{Ahmet A. Ak{\i}n} \\
-  \texttt{github.com/ahmetaa/manifold-amr}
+  \begin{tabular}[t]{c}
+    \textbf{Ahmet A. Ak{\i}n} \\
+    \texttt{ahmetaa@gmail.com}
+  \end{tabular}%
+  \hspace{3.5em}%
+  \begin{tabular}[t]{c}
+    \textbf{Mehmet D. Ak{\i}n} \\
+    \texttt{mdakin@gmail.com}
+  \end{tabular}%
 }
 
 \begin{document}
@@ -310,6 +317,9 @@ In Suite \texttt{4B} (Table~\ref{tab:mujoco}, Figure~\ref{fig:mujoco}), models l
 
 \paragraph{Conclusion.}
 By replacing $2^D$ coordinate subdivisions with a decoupled, $C^2$-smooth quintic level-set error gate paired with exact Veach--Guibas MIS active collocation, \texttt{NeuralAMRNet} and \texttt{NeuralAMRHead} provide a unified, mathematically grounded primitive for inhomogeneous continuous systems---delivering fast standalone high-dimensional control and significant boundary-layer accuracy gains as a lightweight plug-in for modern geometric neural operators.
+
+\section*{Acknowledgments and AI Assistance Disclosure}
+In accordance with machine learning conference policies on large language model and agentic tool disclosure, the authors acknowledge the use of \textbf{Google Antigravity} and \textbf{Gemini} during iterative pair-programming across software engineering, architectural simplification, ablation and cloud GPU benchmark execution, figure generation, and manuscript preparation. All mathematical proofs, unit-tested code invariants, experimental protocols, and empirical claims were verified and approved by the authors, who assume full responsibility for the contents of this work.
 
 \newpage
 \bibliographystyle{plainnat}
