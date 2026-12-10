@@ -1,0 +1,141 @@
+% mlconf.sty — Clean NeurIPS / ICLR / ICML 9-Page Preprint & Anonymous Submission Style
+\NeedsTeXFormat{LaTeX2e}
+\ProvidesPackage{mlconf}[2026/12/10 Clean 9-Page ML Conference Style]
+
+\newif\if@mlconfanon\@mlconfanonfalse
+\newif\if@mlconfpreprint\@mlconfpreprintfalse
+\DeclareOption{anon}{\@mlconfanontrue}
+\DeclareOption{preprint}{\@mlconfpreprinttrue}
+\ProcessOptions\relax
+
+\RequirePackage[verbose=true,letterpaper]{geometry}
+\AtBeginDocument{
+  \newgeometry{
+    textheight=9.0in,
+    textwidth=5.5in,
+    top=1.0in,
+    headheight=12pt,
+    headsep=25pt,
+    footskip=30pt
+  }
+}
+
+\RequirePackage{fancyhdr}
+\pagestyle{fancy}
+\fancyhf{}
+\renewcommand{\headrulewidth}{0pt}
+\fancyfoot[C]{\thepage}
+
+\widowpenalty=10000
+\clubpenalty=10000
+\flushbottom
+\sloppy
+
+% Font & spacing metrics matching standard NeurIPS / ICLR 10pt layout
+\renewcommand{\normalsize}{%
+  \@setfontsize\normalsize\@xpt\@xipt
+  \abovedisplayskip      7\p@ \@plus 2\p@ \@minus 5\p@
+  \abovedisplayshortskip \z@ \@plus 3\p@
+  \belowdisplayskip      \abovedisplayskip
+  \belowdisplayshortskip 4\p@ \@plus 3\p@ \@minus 3\p@
+}
+\normalsize
+
+\renewcommand{\small}{%
+  \@setfontsize\small\@ixpt\@xpt
+  \abovedisplayskip      6\p@ \@plus 1.5\p@ \@minus 4\p@
+  \abovedisplayshortskip \z@  \@plus 2\p@
+  \belowdisplayskip      \abovedisplayskip
+  \belowdisplayshortskip 3\p@ \@plus 2\p@   \@minus 2\p@
+}
+
+\renewcommand{\footnotesize}{\@setfontsize\footnotesize\@ixpt\@xpt}
+\renewcommand{\scriptsize}{\@setfontsize\scriptsize\@viipt\@viiipt}
+\renewcommand{\tiny}{\@setfontsize\tiny\@vipt\@viipt}
+\renewcommand{\large}{\@setfontsize\large\@xiipt{14}}
+\renewcommand{\Large}{\@setfontsize\Large\@xivpt{16}}
+\renewcommand{\LARGE}{\@setfontsize\LARGE\@xviipt{20}}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5.0\p@}
+
+% Section headings
+\renewcommand{\section}{%
+  \@startsection{section}{1}{\z@}%
+                {-2.0ex \@plus -0.5ex \@minus -0.2ex}%
+                { 1.2ex \@plus  0.3ex \@minus  0.2ex}%
+                {\large\bf\raggedright}%
+}
+\renewcommand{\subsection}{%
+  \@startsection{subsection}{2}{\z@}%
+                {-1.6ex \@plus -0.5ex \@minus -0.2ex}%
+                { 0.7ex \@plus  0.2ex}%
+                {\normalsize\bf\raggedright}%
+}
+\renewcommand{\subsubsection}{%
+  \@startsection{subsubsection}{3}{\z@}%
+                {-1.3ex \@plus -0.5ex \@minus -0.2ex}%
+                { 0.4ex \@plus  0.2ex}%
+                {\normalsize\bf\raggedright}%
+}
+\renewcommand{\paragraph}{%
+  \@startsection{paragraph}{4}{\z@}%
+                {0.8ex \@plus 0.3ex \@minus 0.2ex}%
+                {-1em}%
+                {\normalsize\bf}%
+}
+
+% Title block with classic NeurIPS top/bottom rules
+\newcommand{\@noticestring}{%
+  \if@mlconfanon
+    Submitted to Main-Track Machine Learning Conference (Anonymous Double-Blind Review).%
+  \else
+    \if@mlconfpreprint
+      Preprint (\texttt{manifold-amr v0.5.0}). Code and benchmarks: \url{https://github.com/ahmetaa/manifold-amr}.%
+    \else
+      Machine Learning Conference Manuscript.%
+    \fi
+  \fi
+}
+
+\renewcommand{\maketitle}{%
+  \par
+  \begingroup
+    \thispagestyle{fancy}
+    \fancyfoot[C]{\footnotesize \@noticestring \\ \vspace{4pt}\normalsize\thepage}
+    \vbox{%
+      \hsize\textwidth
+      \linewidth\hsize
+      \vskip 0.08in
+      \hrule height 3.5\p@
+      \vskip 0.20in
+      \begin{center}
+        {\LARGE\bf \@title \par}
+      \end{center}
+      \vskip 0.18in
+      \hrule height 1.0\p@
+      \vskip 0.18in
+      \begin{center}
+        \if@mlconfanon
+          {\bf Anonymous Author(s)}\\
+          Paper under double-blind review
+        \else
+          \@author
+        \fi
+      \end{center}
+      \vskip 0.18in
+    }
+  \endgroup
+}
+
+\renewenvironment{abstract}{%
+  \centerline{\large\bf Abstract}%
+  \vspace{0.4ex}%
+  \begin{quote}%
+}{%
+  \par%
+  \end{quote}%
+  \vskip 0.8ex%
+}
+
+\endinput

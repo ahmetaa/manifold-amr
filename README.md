@@ -2,7 +2,8 @@
 
 **Manifold-Localized, $C^2$-Smooth Recursive Refinement & Unbiased Active Collocation for Multi-Scale Neural Networks.**
 
-📄 **Read the complete mathematical formulation, ablations, synthetic falsification, and physical PDE/contact benchmarks:** [**`IDEA.md`**](IDEA.md)  
+📝 **9-Page Conference Paper Manuscript + Technical Appendix (LaTeX & PDF):** [**`paper/main.pdf`**](paper/main.pdf) ([source `paper/main.tex`](paper/main.tex))  
+📄 **Complete mathematical formulation, ablations, and full benchmark tables:** [**`IDEA.md`**](IDEA.md)  
 📘 **Coming from ML / NLP or new to meshes, PDEs, and AMR? Read the visual plain-English guide:** [**`GUIDE.md`**](GUIDE.md)
 
 ![Neural AMR High-Level Concept](outputs/manifold_amr_concept.png)
@@ -32,6 +33,7 @@ $$\hat{y}_L(x) = f_0(x) + \sum_{d=1}^{L} \left(\prod_{k=1}^{d} g_k(x, h_{k-1})\r
 
 | Path | Description |
 | :--- | :--- |
+| [`paper/`](paper/) | Self-contained 9-page ML conference LaTeX manuscript ([`main.tex`](paper/main.tex), [`mlconf.sty`](paper/mlconf.sty), [`references.bib`](paper/references.bib), [`figures/`](paper/figures/)) and compiled [`main.pdf`](paper/main.pdf). |
 | [`GUIDE.md`](GUIDE.md) | Visual, plain-English introduction to meshes, AMR, `NeuralAMRNet`, novelty vs. prior work, and all 8 experiments (written for ML / NLP readers). |
 | [`IDEA.md`](IDEA.md) | Complete mathematical formulation, derivations, 3-seed benchmark tables (`01`–`07`), and 5-seed orthogonal component ablations (`08`). |
 | [`src/manifold_amr/`](src/manifold_amr/) | Core library: [`amr.py`](src/manifold_amr/amr.py) (`NeuralAMRNet`, `NeuralAMRHead`, `query_roi`, CUDA Graph modes), [`gates.py`](src/manifold_amr/gates.py) ($C^2$ quintic gate), [`conflict.py`](src/manifold_amr/conflict.py) (weighted conflict, kurtosis, Wilson–Hilferty $\chi^2_{K_{\text{eff}}}$ calibration), [`active.py`](src/manifold_amr/active.py) (Veach–Guibas MIS weights), [`router.py`](src/manifold_amr/router.py) (optional `C2PrototypePatchRouter`), [`baselines.py`](src/manifold_amr/baselines.py). |

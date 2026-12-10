@@ -1,266 +1,525 @@
-"""Generate high-level conceptual architecture diagram for Neural AMR (outputs/manifold_amr_concept.png)."""
+"""
+Generates the publication-grade hero overview diagram for `README.md`, `IDEA.md`, and `paper/`:
+  - `outputs/manifold_amr_concept.png` (high-DPI raster banner for GitHub)
+  - `paper/figures/fig1_overview.pdf` (if `paper/figures/` exists, vector PDF for LaTeX)
+"""
+
+from __future__ import annotations
 
 from pathlib import Path
 
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.gridspec as gridspec
 import matplotlib.patches as patches
 import matplotlib.pyplot as plt
 import numpy as np
+from matplotlib.axes import Axes
+from matplotlib.colors import LinearSegmentedColormap
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def draw_box(
-    ax,
+def _add_card(
+    ax: Axes,
     x: float,
     y: float,
     w: float,
     h: float,
-    title: str,
-    subtitle: str = "",
-    facecolor: str = "#e7f5ff",
-    edgecolor: str = "#1971c2",
-    lw: float = 2.0,
-    title_color: str = "#1a1a1a",
+    facecolor: str,
+    edgecolor: str,
+    lw: float = 1.6,
+    radius: float = 0.032,
+    shadow: bool = True,
+    zorder: int = 3,
 ) -> None:
-    box = patches.FancyBboxPatch(
+    if shadow:
+        sh = patches.FancyBboxPatch(
+            (x + 0.008, y - 0.010),
+            w,
+            h,
+            boxstyle=f"round,pad=0.012,rounding_size={radius}",
+            facecolor="#0f172a",
+            edgecolor="none",
+            alpha=0.07,
+            zorder=zorder - 1,
+        )
+        ax.add_patch(sh)
+    card = patches.FancyBboxPatch(
         (x, y),
         w,
         h,
-        boxstyle="round,pad=0.02,rounding_size=0.035",
+        boxstyle=f"round,pad=0.012,rounding_size={radius}",
         facecolor=facecolor,
         edgecolor=edgecolor,
         linewidth=lw,
-        zorder=3,
+        zorder=zorder,
     )
-    ax.add_patch(box)
-    cy = y + h * (0.62 if subtitle else 0.50)
-    ax.text(x + w / 2, cy, title, ha="center", va="center", fontsize=8.6, fontweight="bold", color=title_color, zorder=5)
-    if subtitle:
-        ax.text(x + w / 2, y + h * 0.28, subtitle, ha="center", va="center", fontsize=7.2, color="#495057", zorder=5)
+    ax.add_patch(card)
 
 
-def draw_arrow(
-    ax,
+def _arrow(
+    ax: Axes,
     p1: tuple[float, float],
     p2: tuple[float, float],
+    color: str = "#334155",
+    lw: float = 1.8,
     rad: float = 0.0,
-    color: str = "#1971c2",
-    lw: float = 1.9,
     ls: str = "-",
+    zorder: int = 5,
 ) -> None:
     arr = patches.FancyArrowPatch(
         p1,
         p2,
         connectionstyle=f"arc3,rad={rad}",
-        arrowstyle="-|>,head_length=5,head_width=3.2",
+        arrowstyle="-|>,head_length=5.2,head_width=3.2",
         color=color,
         linewidth=lw,
         linestyle=ls,
-        zorder=4,
+        zorder=zorder,
     )
     ax.add_patch(arr)
 
 
-def generate_diagram() -> None:
-    fig, axes = plt.subplots(1, 3, figsize=(18.0, 5.5), dpi=180)
-    fig.patch.set_facecolor("white")
+def _naca0012_airfoil(n: int = 180) -> tuple[np.ndarray, np.ndarray]:
+    beta = np.linspace(0.0, np.pi, n)
+    x = 0.5 * (1.0 - np.cos(beta))
+    yt = 5.0 * 0.12 * (
+        0.2969 * np.sqrt(np.maximum(x, 1e-8))
+        - 0.1260 * x
+        - 0.3516 * (x ** 2)
+        + 0.2843 * (x ** 3)
+        - 0.1015 * (x ** 4)
+    )
+    xu = np.concatenate([x[::-1], x[1:]])
+    yu = np.concatenate([yt[::-1], -yt[1:]])
+    # Rotate by 6 deg angle of attack
+    aoa = np.deg2rad(-7.0)
+    xr = (xu - 0.35) * np.cos(aoa) - yu * np.sin(aoa)
+    yr = (xu - 0.35) * np.sin(aoa) + yu * np.cos(aoa)
+    return xr, yr
 
-    # =========================================================================
-    # Panel 1: Conflict + Kurtosis Subdivision Trigger
-    # =========================================================================
-    ax = axes[0]
-    ax.set_xlim(0, 1)
-    ax.set_ylim(0, 1)
-    ax.axis("off")
-    ax.set_title("1. Principled Subdivision Trigger", fontsize=11.5, fontweight="bold", pad=10, color="#1864ab")
 
-    draw_box(
-        ax, 0.14, 0.72, 0.72, 0.16,
-        "Active Frontier Block (Depth d)",
-        "Exact weighted gradient hooks: O(B·(D_in + D_out))",
-        facecolor="#e7f5ff", edgecolor="#1971c2", title_color="#1864ab",
+def generate_diagram(out_path: Path | None = None, pdf_path: Path | None = None) -> None:
+    plt.rcParams["font.sans-serif"] = "DejaVu Sans"
+    plt.rcParams["mathtext.fontset"] = "dejavusans"
+
+    fig = plt.figure(figsize=(17.2, 5.45), dpi=220)
+    fig.patch.set_facecolor("#ffffff")
+
+    outer = gridspec.GridSpec(
+        1,
+        3,
+        figure=fig,
+        width_ratios=[1.02, 1.24, 1.04],
+        wspace=0.16,
+        left=0.035,
+        right=0.985,
+        top=0.875,
+        bottom=0.095,
     )
 
-    draw_box(
-        ax, 0.06, 0.43, 0.40, 0.18,
-        "Directional Conflict",
-        "ρ = 1 − ||ḡ_w||² / E_w[||g_i||²] ≥ 0.78\n(Opposing sample pulls cancel)",
-        facecolor="#fff4e6", edgecolor="#d9480f", title_color="#d9480f",
-    )
-    draw_box(
-        ax, 0.54, 0.43, 0.40, 0.18,
-        "Multi-Output Kurtosis",
-        "κ_w = Σ α_k E[r_k⁴]/(E[r_k²])² ≥ 4.2\n(Universal κ = 3.0 on Gaussian noise)",
-        facecolor="#f3f0ff", edgecolor="#6741d9", title_color="#5f3dc4",
-    )
-
-    draw_arrow(ax, (0.36, 0.71), (0.26, 0.62), color="#d9480f")
-    draw_arrow(ax, (0.64, 0.71), (0.74, 0.62), color="#6741d9")
-
-    draw_box(
-        ax, 0.08, 0.17, 0.37, 0.15,
-        "Both High → Subdivide!",
-        "Spawn d → d+1 (0.0 loss jump)",
-        facecolor="#d3f9d8", edgecolor="#2b8a3e", title_color="#1b4332",
-    )
-    draw_box(
-        ax, 0.55, 0.17, 0.37, 0.15,
-        "κ ≈ 3.0 → Noise / Smooth",
-        "Refuse split (0 wasted FLOPs)",
-        facecolor="#f8f9fa", edgecolor="#868e96", title_color="#495057",
-    )
-    draw_arrow(ax, (0.26, 0.42), (0.26, 0.33), color="#2b8a3e")
-    draw_arrow(ax, (0.64, 0.42), (0.36, 0.33), color="#2b8a3e")
-    draw_arrow(ax, (0.76, 0.42), (0.74, 0.33), color="#868e96", ls="--")
-
-    ax.text(
-        0.50, 0.06,
-        "Separates localized multi-scale bottlenecks from uniform IID noise\nacross arbitrary output dimensions & sample weights (zero hardcoded quotas)",
-        ha="center", va="center", fontsize=7.8, color="#495057",
-        bbox={"boxstyle": "round,pad=0.35", "facecolor": "#f8f9fa", "edgecolor": "#dee2e6"},
-    )
-
-    # =========================================================================
-    # Panel 2: Decoupled Multi-Resolution Refinement & C^2 Quintic Skip
-    # =========================================================================
-    ax = axes[1]
-    ax.set_xlim(0, 1)
-    ax.set_ylim(0, 1)
-    ax.axis("off")
-    ax.set_title("2. Decoupled Refinement & C² Quintic Skip", fontsize=11.5, fontweight="bold", pad=10, color="#c92a2a")
-
-    draw_box(
-        ax, 0.12, 0.73, 0.54, 0.15,
-        "Coarse Solver  y_{d-1}, h_{d-1}",
-        "Stop-grad sg(·) prevents coarse/fine co-adaptation!",
-        facecolor="#d3f9d8", edgecolor="#2b8a3e", title_color="#1b4332",
-    )
-    ax.text(0.03, 0.80, "x", ha="center", va="center", fontsize=10, fontweight="bold")
-    draw_arrow(ax, (0.06, 0.80), (0.11, 0.80), color="#2b8a3e")
-
-    sg_circ = patches.Circle((0.40, 0.62), 0.042, facecolor="#fff9db", edgecolor="#e67700", lw=1.8, zorder=5)
-    ax.add_patch(sg_circ)
-    ax.text(0.40, 0.62, "sg", ha="center", va="center", fontsize=8.2, fontweight="bold", color="#d9480f", zorder=6)
-    draw_arrow(ax, (0.40, 0.72), (0.40, 0.67), color="#e67700")
-
-    draw_box(
-        ax, 0.08, 0.37, 0.34, 0.18,
-        "C² Quintic Zoom Gate",
-        "g_d = ψ_C2(2.5σ(z_d)−1.25) = 0\nfor z_d ≤ 0 → EXIT EARLY",
-        facecolor="#e7f5ff", edgecolor="#1971c2", title_color="#1864ab",
-    )
-    draw_box(
-        ax, 0.47, 0.35, 0.44, 0.22,
-        "3-Way Multi-Scale Core Δf_d",
-        "¼ sin(ω_d z) ⊕ ¼ SiLU(ω_d z)/√ω_d ⊕ ½ SiLU(z)\nZero-init head → exact 0.0 birth jump",
-        facecolor="#ffe3e3", edgecolor="#c92a2a", title_color="#a61e4d",
-    )
-
-    draw_arrow(ax, (0.36, 0.59), (0.25, 0.56), color="#1971c2")
-    draw_arrow(ax, (0.44, 0.59), (0.63, 0.58), color="#c92a2a")
-    draw_arrow(ax, (0.43, 0.46), (0.46, 0.46), color="#c92a2a")
-
-    sum_circ = patches.Circle((0.84, 0.78), 0.045, facecolor="#f3f0ff", edgecolor="#6741d9", lw=2.0, zorder=5)
-    ax.add_patch(sum_circ)
-    ax.text(0.84, 0.78, "+", ha="center", va="center", fontsize=13, fontweight="bold", color="#5f3dc4", zorder=6)
-    draw_arrow(ax, (0.67, 0.80), (0.79, 0.79), color="#2b8a3e")
-    draw_arrow(ax, (0.82, 0.58), (0.84, 0.73), color="#c92a2a")
-    draw_arrow(ax, (0.89, 0.78), (0.96, 0.78), color="#6741d9")
-    ax.text(0.98, 0.78, "y_d", ha="center", va="center", fontsize=9.5, fontweight="bold")
-
-    ax.text(
-        0.50, 0.21,
-        "Self-supervised BCE error indicator:  z_d > 0  ⇔  P(e_{d-1}(x) > τ_eff · EMA_MSE | x) > 1/3",
-        ha="center", va="center", fontsize=7.8, fontweight="bold", color="#c92a2a",
-    )
-    ax.text(
-        0.50, 0.06,
-        "Smooth ~85% domain exits at d=0 (1× FLOPs); ψ_C2(t) = 6t⁵−15t⁴+10t³\npreserves exact 0.0 & 1.0 with continuous ∇²_x y_hat for 2nd-order PINNs",
-        ha="center", va="center", fontsize=7.7, color="#495057",
-        bbox={"boxstyle": "round,pad=0.35", "facecolor": "#f8f9fa", "edgecolor": "#dee2e6"},
-    )
-
-    # =========================================================================
-    # Panel 3: Manifold-Localized AMR & Active Collocation in R^D
-    # =========================================================================
-    ax = axes[2]
-    ax.set_xlim(0, 1)
-    ax.set_ylim(0, 1)
-    ax.axis("off")
-    ax.set_title("3. Manifold AMR & Active Querying in R^D", fontsize=11.5, fontweight="bold", pad=10, color="#2b8a3e")
-
-    dom = patches.FancyBboxPatch(
-        (0.10, 0.20), 0.80, 0.68,
-        boxstyle="round,pad=0.01,rounding_size=0.03",
-        facecolor="#ebfbee", edgecolor="#2b8a3e", lw=2.0, zorder=1,
-    )
-    ax.add_patch(dom)
-
-    ts = np.linspace(0.13, 0.87, 120)
-    center_y = 0.30 + 0.52 * (ts - 0.13) + 0.09 * np.sin(5.0 * ts)
-    ax.fill_between(
-        ts,
-        np.clip(center_y - 0.11, 0.21, 0.87),
-        np.clip(center_y + 0.11, 0.21, 0.87),
-        color="#ffe8cc",
-        edgecolor="#fd7e14",
-        linewidth=1.6,
-        zorder=2,
-    )
-
-    sub_mask = (ts >= 0.44) & (ts <= 0.72)
-    ts_sub = ts[sub_mask]
-    cy_sub = center_y[sub_mask]
-    ax.fill_between(
-        ts_sub,
-        cy_sub - 0.042,
-        cy_sub + 0.042,
-        color="#ffc9c9",
-        edgecolor="#c92a2a",
-        linewidth=2.0,
-        zorder=3,
-    )
-
-    ax.text(
-        0.28, 0.75,
-        "Smooth Free-Flight (R^D)\nd = 0 only  (~85% states)\ng_1(x) = 0 → fast exit",
-        ha="center", va="center", fontsize=8.0, fontweight="bold", color="#2b8a3e", zorder=5,
-    )
-    ax.annotate(
-        "Level-1 Stiff Pocket Ω_1\n(d = 1, ω_1 = 2.2 + MIS Active Query)",
-        xy=(0.31, 0.47),
-        xytext=(0.56, 0.27),
+    # Top subtle suptitle banner
+    fig.text(
+        0.51,
+        0.955,
+        "Manifold-Localized Neural AMR  —  $C^2$ Level-Set Error Gating & Unbiased MIS Active Collocation",
         ha="center",
-        fontsize=7.7,
+        va="center",
+        fontsize=13.2,
         fontweight="bold",
-        color="#d9480f",
-        arrowprops={"arrowstyle": "->", "color": "#d9480f", "lw": 1.6},
+        color="#0f172a",
+    )
+
+    # =========================================================================
+    # PANEL A: Continuous Manifold Zoom + Active MIS Sampling in R^D
+    # =========================================================================
+    ax_a = fig.add_subplot(outer[0])
+    gx = np.linspace(-1.0, 1.0, 320)
+    gy = np.linspace(-1.0, 1.0, 320)
+    xx, yy = np.meshgrid(gx, gy)
+
+    # Curved shock submanifold phi(x) = 0 with localized core
+    phi = yy - (0.34 * (xx ** 2) + 0.44 * xx - 0.14)
+    core_env = np.exp(-((xx - 0.22) ** 2) / 0.20)
+    phys_field = (
+        0.35 * np.sin(2.0 * xx - 1.2 * yy)
+        + 0.75 * np.tanh(phi / 0.055)
+        + 0.48 * core_env * np.exp(-(phi ** 2) / 0.008) * np.cos(24.0 * phi)
+    )
+
+    cmap_field = LinearSegmentedColormap.from_list(
+        "amr_bg", ["#eff6ff", "#dbeafe", "#f8fafc", "#fee2e2", "#fecaca"], N=256
+    )
+    ax_a.contourf(xx, yy, phys_field, levels=28, cmap=cmap_field, alpha=0.92, zorder=1)
+
+    # Overlay faint 2^D background grid lines to contrast coordinate trees vs curved manifold
+    for gl in np.linspace(-0.75, 0.75, 7):
+        ax_a.axhline(gl, color="#94a3b8", lw=0.45, alpha=0.28, zorder=1)
+        ax_a.axvline(gl, color="#94a3b8", lw=0.45, alpha=0.28, zorder=1)
+
+    # Level-1 and Level-2 Gate Contours
+    d1_score = np.exp(-(phi ** 2) / 0.055) * (0.65 + 0.35 * core_env)
+    d2_score = np.exp(-(phi ** 2) / 0.011) * core_env
+    ax_a.contourf(xx, yy, d1_score, levels=[0.36, 2.0], colors=["#fdba74"], alpha=0.38, zorder=2)
+    ax_a.contour(xx, yy, d1_score, levels=[0.36], colors=["#ea580c"], linewidths=1.8, linestyles="-", zorder=3)
+    ax_a.contourf(xx, yy, d2_score, levels=[0.46, 2.0], colors=["#f87171"], alpha=0.46, zorder=3)
+    ax_a.contour(xx, yy, d2_score, levels=[0.46], colors=["#b91c1c"], linewidths=2.0, linestyles="-", zorder=4)
+
+    xc = np.linspace(-1.0, 1.0, 250)
+    yc = 0.34 * (xc ** 2) + 0.44 * xc - 0.14
+    ax_a.plot(xc, yc, color="#7f1d1d", lw=2.2, ls="--", zorder=5)
+
+    # Scatter sample points: sparse uniform bulk + dense MIS active queries inside Omega_1
+    rng = np.random.default_rng(19)
+    unif_xy = rng.uniform(-0.94, 0.94, size=(42, 2))
+    ax_a.scatter(
+        unif_xy[:, 0],
+        unif_xy[:, 1],
+        s=18,
+        color="#475569",
+        alpha=0.65,
+        edgecolors="white",
+        linewidths=0.4,
+        zorder=6,
+        label="Phase-1 Uniform ($w_{\\mathrm{MIS}}$ anchor)",
+    )
+    act_x = rng.uniform(-0.85, 0.90, size=68)
+    act_y = 0.34 * (act_x ** 2) + 0.44 * act_x - 0.14 + rng.normal(0.0, 0.085, size=68)
+    keep = (act_y > -0.95) & (act_y < 0.95)
+    ax_a.scatter(
+        act_x[keep],
+        act_y[keep],
+        s=28,
+        marker="*",
+        color="#dc2626",
+        edgecolors="#7f1d1d",
+        linewidths=0.35,
+        zorder=7,
+        label="Phase-2 Active Gate ($g_1 > 0$)",
+    )
+
+    ax_a.text(
+        -0.93,
+        0.86,
+        "Smooth Bulk (~88%)\n$g_1(x) = 0 \\rightarrow$ Early Exit ($1\\times$ FLOPs)",
+        fontsize=8.2,
+        fontweight="bold",
+        color="#1e3a8a",
+        va="top",
+        bbox=dict(boxstyle="round,pad=0.35", facecolor="#ffffff", edgecolor="#93c5fd", alpha=0.94),
+        zorder=8,
+    )
+    ax_a.annotate(
+        "Level-1 Collar $\\Omega_1$\n($g_1 > 0$, $\\omega_1 = 2.2$)",
+        xy=(-0.52, -0.30),
+        xytext=(-0.92, 0.24),
+        fontsize=8.0,
+        fontweight="bold",
+        color="#9a3412",
+        arrowprops=dict(arrowstyle="->", color="#ea580c", lw=1.5),
+        bbox=dict(boxstyle="round,pad=0.3", facecolor="#fff7ed", edgecolor="#fdba74", alpha=0.95),
+        zorder=8,
+    )
+    ax_a.annotate(
+        "Level-2 Shock Core $\\Omega_2$\n($g_1 g_2 > 0$, $\\omega_2 = 4.84$)",
+        xy=(0.28, 0.01),
+        xytext=(0.04, -0.56),
+        fontsize=8.0,
+        fontweight="bold",
+        color="#991b1b",
+        arrowprops=dict(arrowstyle="->", color="#b91c1c", lw=1.5),
+        bbox=dict(boxstyle="round,pad=0.3", facecolor="#fef2f2", edgecolor="#fca5a5", alpha=0.95),
+        zorder=8,
+    )
+
+    ax_a.set_xlim(-1.0, 1.0)
+    ax_a.set_ylim(-1.0, 1.0)
+    ax_a.set_xticks([-1.0, -0.5, 0.0, 0.5, 1.0])
+    ax_a.set_yticks([-1.0, -0.5, 0.0, 0.5, 1.0])
+    ax_a.tick_params(labelsize=8.0, colors="#475569")
+    for sp in ax_a.spines.values():
+        sp.set_edgecolor("#cbd5e1")
+    ax_a.set_xlabel("Ambient State / Coordinate Space $\\mathbb{R}^D$ ($O(D)$ vs. $2^D$ Octrees)", fontsize=8.8, color="#1e293b")
+    ax_a.set_title("A. Level-Set Manifold Zoom & MIS Active Collocation", fontsize=10.6, fontweight="bold", color="#0f172a", pad=8)
+    ax_a.legend(loc="lower right", fontsize=7.5, framealpha=0.94, edgecolor="#cbd5e1")
+
+    # =========================================================================
+    # PANEL B: Architecture Schematic + Embedded C^2 Quintic Gate Curve
+    # =========================================================================
+    ax_b = fig.add_subplot(outer[1])
+    ax_b.set_xlim(0.0, 1.0)
+    ax_b.set_ylim(0.0, 1.0)
+    ax_b.axis("off")
+    ax_b.set_title("B. Decoupled Multi-Scale Hierarchy & 3-Line Operator Head", fontsize=10.6, fontweight="bold", color="#0f172a", pad=8)
+
+    # Outer subtle panel border
+    _add_card(ax_b, 0.01, 0.01, 0.98, 0.97, facecolor="#f8fafc", edgecolor="#e2e8f0", lw=1.1, radius=0.025, shadow=False, zorder=1)
+
+    # Input pill
+    _add_card(ax_b, 0.028, 0.72, 0.108, 0.17, facecolor="#f1f5f9", edgecolor="#64748b", lw=1.5, radius=0.025)
+    ax_b.text(0.082, 0.825, "Input $x$", ha="center", va="center", fontsize=8.4, fontweight="bold", color="#0f172a", zorder=6)
+    ax_b.text(0.082, 0.760, "$x \\in \\mathbb{R}^D$", ha="center", va="center", fontsize=7.5, color="#475569", zorder=6)
+
+    # Coarse Trunk / Operator Backbone card
+    _add_card(ax_b, 0.182, 0.71, 0.590, 0.19, facecolor="#ecfdf5", edgecolor="#059669", lw=1.7)
+    ax_b.text(
+        0.477,
+        0.842,
+        "Coarse Trunk $f_0(x)$  or  SOTA Backbone (Transolver-3)",
+        ha="center",
+        va="center",
+        fontsize=8.0,
+        fontweight="bold",
+        color="#065f46",
         zorder=6,
     )
-    ax.annotate(
-        "Nested Shock/Impact Core Ω_2 ⊂ Ω_1\n(d = 2, ω_2 = 4.84)",
-        xy=(0.58, 0.62),
-        xytext=(0.45, 0.82),
+    ax_b.text(
+        0.477,
+        0.762,
+        "Low-frequency smooth prediction $\\hat{y}_0(x)$ + latent features $h_0(x)$",
         ha="center",
-        fontsize=7.8,
+        va="center",
+        fontsize=7.2,
+        color="#047857",
+        zorder=6,
+    )
+    _arrow(ax_b, (0.148, 0.805), (0.174, 0.805), color="#059669")
+
+    # Stop-gradient badge
+    _add_card(ax_b, 0.305, 0.555, 0.21, 0.085, facecolor="#fffbeb", edgecolor="#d97706", lw=1.4, radius=0.02, shadow=False)
+    ax_b.text(
+        0.41,
+        0.597,
+        "Stop-Grad $\\mathrm{sg}(h_0)$",
+        ha="center",
+        va="center",
+        fontsize=7.9,
         fontweight="bold",
-        color="#c92a2a",
-        arrowprops={"arrowstyle": "->", "color": "#c92a2a", "lw": 1.6},
+        color="#b45309",
+        zorder=6,
+    )
+    _arrow(ax_b, (0.41, 0.70), (0.41, 0.65), color="#d97706", lw=1.6)
+
+    # Localized C^2 Zoom Gate Card (left middle)
+    _add_card(ax_b, 0.035, 0.20, 0.405, 0.30, facecolor="#eff6ff", edgecolor="#2563eb", lw=1.7)
+    ax_b.text(
+        0.237,
+        0.462,
+        "$C^2$ Quintic Error Gate $g_d$",
+        ha="center",
+        va="center",
+        fontsize=8.5,
+        fontweight="bold",
+        color="#1e40af",
+        zorder=6,
+    )
+    ax_b.text(
+        0.237,
+        0.405,
+        "$\\psi_{C^2}(t) = 6t^5 - 15t^4 + 10t^3$\n$\\chi^2_{K_{\\mathrm{eff}}}$ self-supervised BCE",
+        ha="center",
+        va="center",
+        fontsize=7.2,
+        color="#1e3a8a",
         zorder=6,
     )
 
-    ax.text(
-        0.50, 0.06,
-        "Escapes 2^D octree blowup in D = 5–30 and focuses simulator/PDE queries\non g_1(x) > 0 with unbiased Multiple Importance Sampling (MIS) weights.",
-        ha="center", va="center", fontsize=7.8, color="#495057",
-        bbox={"boxstyle": "round,pad=0.35", "facecolor": "#f8f9fa", "edgecolor": "#dee2e6"},
+    # Embedded mini plot of C^2 quintic curve inside Gate card!
+    inset_g = ax_b.inset_axes((0.072, 0.225, 0.33, 0.135), zorder=7)
+    zz = np.linspace(-1.0, 2.8, 200)
+    tt = np.clip(2.5 / (1.0 + np.exp(-zz)) - 1.25, 0.0, 1.0)
+    gg = (tt ** 3) * (10.0 - 15.0 * tt + 6.0 * (tt ** 2))
+    inset_g.axvspan(-1.0, 0.0, color="#dbeafe", alpha=0.7)
+    inset_g.plot(zz, (zz > 0).astype(float), ":", color="#dc2626", lw=1.1)
+    inset_g.plot(zz, gg, "-", color="#1d4ed8", lw=2.0)
+    inset_g.text(-0.52, 0.48, "$g_d = 0$\n(Skip!)", ha="center", va="center", fontsize=6.4, fontweight="bold", color="#1e40af")
+    inset_g.text(1.75, 0.42, "$C^2$ Smooth\n$g'=g''=0$", ha="center", va="center", fontsize=6.2, color="#0f172a")
+    inset_g.set_xlim(-1.0, 2.8)
+    inset_g.set_ylim(-0.12, 1.15)
+    inset_g.set_xticks([])
+    inset_g.set_yticks([0, 1])
+    inset_g.tick_params(labelsize=6.2)
+    for sp in inset_g.spines.values():
+        sp.set_edgecolor("#93c5fd")
+
+    # RefinementCore Card (right middle)
+    _add_card(ax_b, 0.495, 0.20, 0.470, 0.30, facecolor="#fef2f2", edgecolor="#dc2626", lw=1.7)
+    ax_b.text(
+        0.730,
+        0.460,
+        "Refinement Core $\\Delta f_d(x, \\mathrm{sg}(h_{d-1}))$",
+        ha="center",
+        va="center",
+        fontsize=8.3,
+        fontweight="bold",
+        color="#991b1b",
+        zorder=6,
+    )
+    ax_b.text(
+        0.730,
+        0.372,
+        "$\\left[\\sin(\\omega_d z_{\\mathrm{w}}) \\;\\oplus\\; \\frac{\\mathrm{SiLU}(\\omega_d z_{\\mathrm{k}})}{\\sqrt{\\omega_d}} \\;\\oplus\\; \\mathrm{SiLU}(z_{\\mathrm{c}})\\right]$\n"
+        "• Zero-init readout ($0.0$ split jump)\n"
+        "• Tikhonov collar + ROI-safe CUDAGraph",
+        ha="center",
+        va="center",
+        fontsize=7.1,
+        color="#7f1d1d",
+        linespacing=1.35,
+        zorder=6,
+    )
+    ax_b.text(
+        0.730,
+        0.238,
+        "Executed ONLY where $g_d(x) > 0$ (2.7%–13% duty)",
+        ha="center",
+        va="center",
+        fontsize=6.75,
+        fontweight="bold",
+        color="#b91c1c",
+        bbox=dict(boxstyle="round,pad=0.20", facecolor="#fee2e2", edgecolor="#fca5a5"),
+        zorder=6,
     )
 
-    plt.tight_layout(w_pad=1.3)
-    out = Path("outputs/manifold_amr_concept.png")
-    out.parent.mkdir(exist_ok=True)
-    plt.savefig(out, dpi=180, bbox_inches="tight")
+    # Connectors from sg(h_0) and Gate -> Core -> Output Sum
+    _arrow(ax_b, (0.34, 0.55), (0.24, 0.512), color="#2563eb", lw=1.6)
+    _arrow(ax_b, (0.48, 0.55), (0.65, 0.512), color="#dc2626", lw=1.6)
+    _arrow(ax_b, (0.452, 0.35), (0.487, 0.35), color="#2563eb", lw=1.8)
+
+    # Output sum circle & final prediction pill
+    sum_c = patches.Circle((0.845, 0.805), 0.036, facecolor="#f5f3ff", edgecolor="#7c3aed", lw=1.8, zorder=6)
+    ax_b.add_patch(sum_c)
+    ax_b.text(0.845, 0.805, "$+$", ha="center", va="center", fontsize=11.5, fontweight="bold", color="#6d28d9", zorder=7)
+    _arrow(ax_b, (0.784, 0.805), (0.806, 0.805), color="#059669", lw=1.8)
+    _arrow(ax_b, (0.845, 0.512), (0.845, 0.764), color="#dc2626", lw=1.8)
+
+    ax_b.text(
+        0.942,
+        0.805,
+        "$\\hat{y}_L(x)$",
+        ha="center",
+        va="center",
+        fontsize=9.5,
+        fontweight="bold",
+        color="#4c1d95",
+        zorder=7,
+    )
+    _arrow(ax_b, (0.884, 0.805), (0.908, 0.805), color="#7c3aed", lw=1.8)
+
+    # Bottom summary pill inside Panel B
+    _add_card(ax_b, 0.03, 0.045, 0.94, 0.105, facecolor="#ffffff", edgecolor="#cbd5e1", lw=1.1, radius=0.02, shadow=False)
+    ax_b.text(
+        0.50,
+        0.097,
+        "$\\hat{y}_L(x) = f_0(x) + \\sum_{d=1}^{L} \\left(\\prod_{k=1}^{d} g_k(x, h_{k-1})\\right) \\Delta f_d(x, h_{d-1})$"
+        "   |   Fixed-Depth ($0$ hooks) or Dynamic ($\\rho_{\\mathrm{conflict}}, \\kappa$)",
+        ha="center",
+        va="center",
+        fontsize=7.0,
+        color="#1e293b",
+        zorder=6,
+    )
+
+    # =========================================================================
+    # PANEL C: Empirical Payoff — Airfoil Boundary-Layer Zoom & 67 Hz Control
+    # =========================================================================
+    sub_c = gridspec.GridSpecFromSubplotSpec(2, 1, subplot_spec=outer[2], height_ratios=[1.12, 0.92], hspace=0.34)
+
+    # Top C1: AirfRANS Airfoil Unstructured Boundary-Layer Zoom (2.7% duty cycle)
+    ax_c1 = fig.add_subplot(sub_c[0])
+    xa, ya = _naca0012_airfoil(200)
+    rng_af = np.random.default_rng(42)
+
+    # Generate unstructured mesh cloud: dense near surface + wake, sparser freestream
+    n_free = 420
+    fx = rng_af.uniform(-0.62, 0.88, n_free)
+    fy = rng_af.uniform(-0.36, 0.36, n_free)
+    dists = np.min((fx[:, None] - xa[None, :]) ** 2 + (fy[:, None] - ya[None, :]) ** 2, axis=1)
+    keep_f = dists > 0.0022
+    ax_c1.scatter(fx[keep_f], fy[keep_f], s=6.5, color="#94a3b8", alpha=0.45, label="Freestream $d=0$ (97.3%)")
+
+    # Boundary-layer + leading-edge suction cliff active vertices (2.7%)
+    idx_bl = rng_af.choice(len(xa), size=135, replace=True)
+    # Concentrate extra vertices near leading edge (suction cliff)
+    le_idx = np.where(xa < -0.18)[0]
+    idx_le = rng_af.choice(le_idx, size=75, replace=True)
+    all_idx = np.concatenate([idx_bl, idx_le])
+    normals_x = xa[all_idx] - (-0.10)
+    normals_y = ya[all_idx] * 3.5
+    n_len = np.hypot(normals_x, normals_y) + 1e-6
+    offset = np.abs(rng_af.normal(0.012, 0.014, size=len(all_idx)))
+    bx = xa[all_idx] + (normals_x / n_len) * offset
+    by = ya[all_idx] + (normals_y / n_len) * offset
+    ax_c1.scatter(bx, by, s=14, color="#dc2626", alpha=0.88, zorder=4, label="ActiveAMR Head (2.7% zoom)")
+
+    ax_c1.fill(xa, ya, facecolor="#1e293b", edgecolor="#0f172a", lw=1.4, zorder=5)
+    ax_c1.text(
+        0.85,
+        0.31,
+        "Transolver-3 + NeuralAMRHead\n• $-23.1\\%$ Near-Wall MSE\n• $-31.3\\%$ Suction-Cliff MSE\n• $10.18\\%$ $p_{\\mathrm{wall}}$ Rel $L_2$",
+        ha="right",
+        va="top",
+        fontsize=7.35,
+        fontweight="bold",
+        color="#991b1b",
+        bbox=dict(boxstyle="round,pad=0.3", facecolor="#fef2f2", edgecolor="#fca5a5", alpha=0.95),
+        zorder=6,
+    )
+    ax_c1.set_xlim(-0.62, 0.88)
+    ax_c1.set_ylim(-0.35, 0.35)
+    ax_c1.set_xticks([])
+    ax_c1.set_yticks([])
+    for sp in ax_c1.spines.values():
+        sp.set_edgecolor("#cbd5e1")
+    ax_c1.set_title("C1. AirfRANS CFD Plug-In (ICML'26 Transolver-3)", fontsize=9.8, fontweight="bold", color="#0f172a", pad=6)
+    ax_c1.legend(loc="lower left", fontsize=7.1, framealpha=0.94, edgecolor="#cbd5e1")
+
+    # Bottom C2: High-D Robotics Active Contact & Real-Time MPPI Control Comparison
+    ax_c2 = fig.add_subplot(sub_c[1])
+    methods = ["ResNet-L\n(Uniform)", "ResNet-L\n(+Ens Data)", "5× Deep\nEnsemble", "NeuralAMR\n(Active+MIS)"]
+    returns = [265.8, 392.1, 553.2, 537.9]
+    hz_vals = [53.6, 53.4, 17.9, 47.8]
+    bar_cols = ["#94a3b8", "#60a5fa", "#fb923c", "#dc2626"]
+
+    x_pos = np.arange(len(methods))
+    bars = ax_c2.bar(x_pos, returns, width=0.54, color=bar_cols, alpha=0.90, edgecolor="#334155", linewidth=0.8)
+    ax_c2.set_xticks(x_pos)
+    ax_c2.set_xticklabels(methods, fontsize=7.6, color="#1e293b")
+    ax_c2.set_ylabel("MPPI Return", fontsize=8.2, color="#1e293b")
+    ax_c2.set_ylim(0, 695)
+    ax_c2.tick_params(axis="y", labelsize=7.5, colors="#475569")
+    ax_c2.grid(True, axis="y", alpha=0.28)
+    for sp in ax_c2.spines.values():
+        sp.set_edgecolor("#cbd5e1")
+    for idx_b, (b, ret, hz) in enumerate(zip(bars, returns, hz_vals)):
+        lbl = f"{ret:.0f}\n({hz:.0f} Hz)" if idx_b >= 2 else f"{ret:.0f}"
+        ax_c2.text(
+            b.get_x() + b.get_width() / 2.0,
+            ret + 16,
+            lbl,
+            ha="center",
+            va="bottom",
+            fontsize=7.1,
+            fontweight="bold" if idx_b == 3 else "normal",
+            color="#991b1b" if idx_b == 3 else "#334155",
+        )
+    ax_c2.set_title("C2. 23D HalfCheetah GPU MPPI Return & Speed", fontsize=9.8, fontweight="bold", color="#0f172a", pad=6)
+
+    target = out_path if out_path is not None else (REPO_ROOT / "outputs" / "manifold_amr_concept.png")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(target, dpi=220)
+    if pdf_path is not None:
+        pdf_path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(pdf_path)
     plt.close(fig)
-    print(f"Saved Neural AMR concept diagram -> {out}")
+    print(f"Saved Neural AMR overview figure -> {target}")
 
 
 if __name__ == "__main__":
-    generate_diagram()
+    pdf_default = REPO_ROOT / "paper" / "figures" / "fig1_overview.pdf"
+    generate_diagram(
+        out_path=REPO_ROOT / "outputs" / "manifold_amr_concept.png",
+        pdf_path=pdf_default if pdf_default.parent.exists() else None,
+    )
