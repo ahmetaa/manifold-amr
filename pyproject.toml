@@ -6,7 +6,6 @@ readme = "README.md"
 license = { file = "LICENSE" }
 authors = [
     { name = "Ahmet A. Akın", email = "ahmetaa@gmail.com" },
-    { name = "Mehmet D. Akın", email = "mdakin@gmail.com" },
 ]
 requires-python = ">=3.12"
 dependencies = [
