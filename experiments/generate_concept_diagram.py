@@ -140,31 +140,29 @@ def generate_diagram(out_path: Path | None = None, pdf_path: Path | None = None)
     gy = np.linspace(-1.0, 1.0, 320)
     xx, yy = np.meshgrid(gx, gy)
 
-    # Curved shock submanifold phi(x) = 0 with localized core
+    # Smooth low-frequency bulk field (uniform cool slate/blue palette on both sides of the shock
+    # so warm amber/red colors belong exclusively to active refinement collars Omega_1 and Omega_2)
     phi = yy - (0.34 * (xx ** 2) + 0.44 * xx - 0.14)
     core_env = np.exp(-((xx - 0.22) ** 2) / 0.20)
-    phys_field = (
-        0.35 * np.sin(2.0 * xx - 1.2 * yy)
-        + 0.75 * np.tanh(phi / 0.055)
-        + 0.48 * core_env * np.exp(-(phi ** 2) / 0.008) * np.cos(24.0 * phi)
-    )
+    smooth_bulk = 0.55 * np.sin(2.1 * xx - 1.3 * yy) + 0.35 * np.cos(1.6 * xx + 1.7 * yy)
 
-    cmap_field = LinearSegmentedColormap.from_list(
-        "amr_bg", ["#eff6ff", "#dbeafe", "#f8fafc", "#fee2e2", "#fecaca"], N=256
+    cmap_bulk = LinearSegmentedColormap.from_list(
+        "amr_cool_bulk", ["#e0f2fe", "#eff6ff", "#f8fafc", "#eef2ff"], N=256
     )
-    ax_a.contourf(xx, yy, phys_field, levels=28, cmap=cmap_field, alpha=0.92, zorder=1)
+    ax_a.contourf(xx, yy, smooth_bulk, levels=20, cmap=cmap_bulk, alpha=0.95, zorder=1)
+    ax_a.contour(xx, yy, smooth_bulk, levels=8, colors=["#93c5fd"], linewidths=0.6, alpha=0.45, zorder=1)
 
     # Overlay faint 2^D background grid lines to contrast coordinate trees vs curved manifold
     for gl in np.linspace(-0.75, 0.75, 7):
-        ax_a.axhline(gl, color="#94a3b8", lw=0.45, alpha=0.28, zorder=1)
-        ax_a.axvline(gl, color="#94a3b8", lw=0.45, alpha=0.28, zorder=1)
+        ax_a.axhline(gl, color="#94a3b8", lw=0.45, alpha=0.25, zorder=1)
+        ax_a.axvline(gl, color="#94a3b8", lw=0.45, alpha=0.25, zorder=1)
 
-    # Level-1 and Level-2 Gate Contours
+    # Level-1 and Level-2 Gate Contours (warm amber -> deep red strictly inside active collars)
     d1_score = np.exp(-(phi ** 2) / 0.055) * (0.65 + 0.35 * core_env)
     d2_score = np.exp(-(phi ** 2) / 0.011) * core_env
-    ax_a.contourf(xx, yy, d1_score, levels=[0.36, 2.0], colors=["#fdba74"], alpha=0.38, zorder=2)
+    ax_a.contourf(xx, yy, d1_score, levels=[0.36, 2.0], colors=["#fed7aa"], alpha=0.72, zorder=2)
     ax_a.contour(xx, yy, d1_score, levels=[0.36], colors=["#ea580c"], linewidths=1.8, linestyles="-", zorder=3)
-    ax_a.contourf(xx, yy, d2_score, levels=[0.46, 2.0], colors=["#f87171"], alpha=0.46, zorder=3)
+    ax_a.contourf(xx, yy, d2_score, levels=[0.46, 2.0], colors=["#fca5a5"], alpha=0.78, zorder=3)
     ax_a.contour(xx, yy, d2_score, levels=[0.46], colors=["#b91c1c"], linewidths=2.0, linestyles="-", zorder=4)
 
     xc = np.linspace(-1.0, 1.0, 250)
