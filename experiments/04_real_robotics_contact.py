@@ -58,37 +58,9 @@ from manifold_amr import (
     count_parameters,
     update_amr_cosine_lr,
 )
-
-
-# =====================================================================
-# Shared Exact Veach-Guibas / Horvitz-Thompson MIS Balance Weights
-# =====================================================================
-def compute_mis_balance_weights(
-    unif_in_omega: torch.Tensor,
-    act_in_omega: torch.Tensor,
-    p_base: float,
-    n_open_act: int,
-) -> torch.Tensor:
-    """
-    Exact Multiple Importance Sampling (MIS) / finite-pool Horvitz-Thompson inverse inclusion
-    probability weights `w*(x) = p(x) / q_mix(x)` across Phase-1 uniform + Phase-2 active samples.
-    """
-    n_unif = unif_in_omega.numel()
-    n_act = act_in_omega.numel()
-    n_tot = float(n_unif + n_act)
-    n_short = max(0, n_act - n_open_act)
-
-    p_clamped = min(max(p_base, 1e-3), 1.0 - 1e-3)
-    in_om = torch.cat([unif_in_omega.bool(), act_in_omega.bool()], dim=0)
-
-    q_over_p = torch.full((int(n_tot),), n_unif / n_tot, dtype=torch.float32, device=in_om.device)
-    if n_open_act > 0:
-        q_over_p = q_over_p + (n_open_act / n_tot) * in_om.float() / p_clamped
-    if n_short > 0:
-        q_over_p = q_over_p + (n_short / n_tot) * (~in_om).float() / (1.0 - p_clamped)
-
-    w = 1.0 / q_over_p.clamp_min(1e-6)
-    return w / w.mean().clamp_min(1e-8)
+from manifold_amr import (
+    compute_mis_weights as compute_mis_balance_weights,
+)
 
 
 def _predict_with_flops(

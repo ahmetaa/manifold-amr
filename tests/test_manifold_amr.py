@@ -357,6 +357,7 @@ def test_null_control_refuses_subdivision_on_pure_homoscedastic_noise():
             min_conflict_ratio=0.75,
             min_error_kurtosis=4.2,
         )
+        assert model.conflict_monitor is not None
         assert not did_split, f"Should NOT subdivide on {out_d}D Gaussian noise! Stats: {model.conflict_monitor.stats()}"
 
 
@@ -555,4 +556,127 @@ def test_zero_sync_forward_modes_match_dynamic_on_cpu_and_cuda():
             assert torch.allclose(outs["dynamic"], outs[mode], atol=1e-5), (
                 f"[{dev_str}] Mode {mode} diverged from dynamic: {(outs['dynamic'] - outs[mode]).abs().max()}"
             )
+
+
+def test_roi_query_and_cudagraph_warmup_prevent_silent_topk_token_dropping():
+    """
+    Regression test for static_topk ROI truncation:
+    When a model's stationary zoom_cap is ~11% (trained on uniform data) and a user queries a
+    B=2048 batch of 100%-active shock/contact ROI points (B * W = 131,072 > 65,536), both
+    `query_roi(x)` (`exact=True`) and fresh CUDA Graph warmup must preserve 100% accuracy.
+    """
+    devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+    for dev_str in devices:
+        dev = torch.device(dev_str)
+        torch.manual_seed(91)
+        model = NeuralAMRNet(in_dim=16, out_dim=8, coarse_width=64, refine_width=64, max_levels=2).to(dev)
+        model.subdivide()
+        model.subdivide()
+        model.eval()
+
+        with torch.no_grad():
+            for lvl in model.levels:
+                assert isinstance(lvl, RefinementLevel) and lvl.gate is not None
+                nn.init.normal_(lvl.core.head.weight, std=0.5)
+                lvl.set_zoom_cap(0.11)
+                lvl.gate.fc3.bias.fill_(2.5)  # 100% active ROI points!
+
+            x_roi = torch.randn(2048, 16, device=dev)
+            model.forward_mode = "dynamic"
+            y_exact = model(x_roi)
+
+            model.forward_mode = "auto"
+            model.invalidate_cuda_graphs()
+            y_roi = model.query_roi(x_roi)
+            assert torch.allclose(y_exact, y_roi, atol=1e-5), (
+                f"[{dev_str}] query_roi dropped active tokens! Max diff: {(y_exact - y_roi).abs().max()}"
+            )
+
+            # Fresh auto/CUDAGraph capture on ROI batch must also auto-expand zoom_cap during warmup
+            model.invalidate_cuda_graphs()
+            for lvl in model.levels:
+                assert isinstance(lvl, RefinementLevel)
+                lvl.set_zoom_cap(0.11)
+            y_auto_fresh = model(x_roi)
+            assert torch.allclose(y_exact, y_auto_fresh, atol=1e-5), (
+                f"[{dev_str}] Fresh auto forward dropped ROI tokens! Max diff: {(y_exact - y_auto_fresh).abs().max()}"
+            )
+
+
+def test_fixed_depth_init_levels_trains_without_hooks_or_subdivide_calls():
+    """
+    Verify simplified Fixed-Depth AMR (`init_levels = max_levels`) attaches zero ConflictMonitor
+    hooks and trains cleanly in a standard 4-line PyTorch optimizer loop + state_dict round-trip.
+    """
+    torch.manual_seed(123)
+    model = NeuralAMRNet(in_dim=4, out_dim=2, coarse_width=16, refine_width=16, max_levels=2, init_levels=2)
+    assert model.num_refinement_levels == 2
+    assert model.conflict_monitor is None
+
+    x = torch.randn(64, 4)
+    y = torch.sin(3.0 * x[:, :2])
+    with torch.no_grad():
+        y0_coarse, _ = model.coarse(x)
+        y0_full = model(x)
+    assert torch.allclose(y0_coarse, y0_full, atol=1e-7)
+
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-2)
+    for _ in range(8):
+        opt.zero_grad()
+        loss, _ = model.compute_training_loss(x, y)
+        loss.backward()
+        opt.step()
+
+    model.eval()
+    with torch.no_grad():
+        y_pred = model(x)
+    assert F.mse_loss(y_pred, y).item() < F.mse_loss(y0_full, y).item()
+
+    fresh = NeuralAMRNet(in_dim=4, out_dim=2, coarse_width=16, refine_width=16, max_levels=2, init_levels=0)
+    fresh.load_state_dict(model.state_dict(), strict=True)
+    fresh.eval()
+    with torch.no_grad():
+        assert torch.allclose(y_pred, fresh(x), atol=1e-6)
+
+
+def test_neural_amr_head_plugin_and_unified_mis_weights():
+    """Verify NeuralAMRHead 0-jump initialization, unified loss training, sparse skip, and compute_mis_weights."""
+    from manifold_amr import NeuralAMRHead, compute_mis_weights
+
+    torch.manual_seed(55)
+    head = NeuralAMRHead(in_dim=6, feat_dim=24, out_dim=3, width=32, num_blocks=1, gate_hidden=16)
+    x = torch.randn(4, 20, 6)
+    h = torch.randn(4, 20, 24, requires_grad=True)
+    y_base = torch.randn(4, 20, 3, requires_grad=True)
+    y_tgt = y_base.detach() + 0.8 * torch.sin(4.0 * x[:, :, :3])
+
+    head.eval()
+    with torch.no_grad():
+        corr0 = head(x, h)
+    assert torch.allclose(corr0, torch.zeros_like(corr0), atol=1e-7)
+
+    head.train()
+    opt = torch.optim.AdamW(head.parameters(), lr=1e-2)
+    for _ in range(6):
+        opt.zero_grad()
+        h_loss, y_ref = head.compute_loss(x, h, y_base, y_tgt)
+        h_loss.backward()
+        assert h.grad is None and y_base.grad is None, "NeuralAMRHead leaked gradients into backbone!"
+        opt.step()
+
+    head.eval()
+    zr = head.zoom_rate(x, h)
+    assert 0.0 <= zr <= 1.0
+    assert head.flops_per_sample(zoom_rate=zr) <= head.flops_per_sample(zoom_rate=1.0)
+
+    w_mis = compute_mis_weights(
+        torch.tensor([True, False, False, False]),
+        torch.tensor([True, True]),
+        p_base=0.25,
+        n_open_act=2,
+    )
+    assert w_mis.shape == (6,)
+    assert abs(float(w_mis.mean().item()) - 1.0) < 1e-5
+    assert float(w_mis[0].item()) < float(w_mis[1].item())
+
 

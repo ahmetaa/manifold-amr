@@ -1,33 +1,38 @@
 """
-Manifold-Localized Neural Adaptive Mesh Refinement (`NeuralAMRNet`)
-===================================================================
-Starts with a compact coarse residual network (`CoarseTrunk`, depth d = 0) and dynamically
-grows function-preserving, multi-scale localized refinement levels (`RefinementLevel`, d = 1, 2, ...)
-ONLY when and where representational conflict + localized residual kurtosis demand it:
+Manifold-Localized Neural Adaptive Mesh Refinement (`NeuralAMRNet` & `NeuralAMRHead`)
+=====================================================================================
+Provides both:
+  1. `NeuralAMRNet`: A multi-scale residual network starting from a compact low-frequency
+     `CoarseTrunk` (`d = 0`) with `L` nested `RefinementLevel` modules (`d = 1, ..., L`) —
+     usable either as a **fixed-depth** gated hierarchy (`init_levels=L`, zero gradient hooks,
+     standard PyTorch training loop) or with **autonomous depth/patch subdivision** (`init_levels=0`):
 
-    y_L(x) = f_0(x) + sum_{d=1}^L (prod_{k=1}^d g_k(x, h_{k-1})) * Delta_f_d(x, h_{d-1})
+         y_L(x) = f_0(x) + sum_{d=1}^L (prod_{k=1}^d g_k(x, h_{k-1})) * Delta_f_d(x, h_{d-1})
 
-Three core principles fixing naive neural subdivision:
-  1. Exact Weighted Per-Sample Conflict + Multi-Output Kurtosis Trigger (`ConflictMonitor`):
-     Subdivides only when within-batch sample gradients cancel out (`conflict_ratio >= 0.78`)
-     AND residual error is localized/leptokurtic (`error_kurtosis >= 4.2`, vs universal `3.0`
-     for homoscedastic Gaussian noise across any output dimension `K = out_dim >= 1`).
-  2. Decoupled Multi-Resolution Supervision + C^2-Smooth Neural A-Posteriori Error Gating:
+  2. `NeuralAMRHead`: A lightweight 3-line plug-in C^2-gated refinement head (`g_1 * Delta_f_1`)
+     for attaching localized boundary-layer / shock refinement onto any global backbone
+     (e.g., `Transolver`, `Transolver-3`, `PointNet`, GNNs, or ResNets).
+
+Core mathematical invariants:
+  1. Decoupled Multi-Resolution Supervision + C^2-Smooth Quintic Error Gates:
      Coarse levels optimize global accuracy independently (`sg(y_{d-1}), sg(h_{d-1})`), while each
-     `LocalizedZoomGate` trains as a self-supervised a-posteriori error estimator predicting
-     `P(e_{d-1}(x) > tau_eff * EMA(e_{d-1}) | x)` (`tau_refine = 1.65`, `pos_weight = 2.0`,
-     `P(chi_1^2 > 1.65) = 0.199 < 1/3`). Using the quintic Hermite gate collar
-     `g_d = psi_C2(clamp(2.5 * sigmoid(z_d) - 1.25, 0, 1))` guarantees exact `0.0` for `z_d <= 0`,
-     exact `1.0` for `z_d >= ln(9)`, and continuous 1st & 2nd spatial derivatives everywhere.
-     Note on collar residual target: `Delta_f_d` fits bounded `r_{d-1}` directly over a
-     boundary-anchoring collar (`z_d > -1.2`) rather than `(r_{d-1} - g_d Delta_f_d)^2`,
-     deliberately avoiding `1 / g_d` inverse-gate weight blowups where `0 < g_d << 1`.
-  3. Subspace-Inherited 3-Way Multi-Scale Basis + Exact Nested Skipping:
-     Refinement level `d` splits features into `1/4 sin(omega_d z)` periodic wavelets,
-     `1/4 SiLU(omega_d z) / sqrt(omega_d)` steepened unilateral hinges, and `1/2 SiLU(z)` smooth
-     context (`omega_d = freq_base^d`, default `freq_base = 2.2`), with a zero-initialized readout
-     (`0.0` loss jump). Samples with `g_d(x) == 0.0` exit early without evaluating `Delta_f_d` or
-     any deeper gates/levels.
+     `LocalizedZoomGate` predicts `P(e_{d-1}(x) > tau_eff * EMA(e_{d-1}) | x)` (`pos_weight = 2.0`,
+     with `tau_eff` calibrated across any output dimension `K >= 1` via the Wilson-Hilferty
+     `chi^2_{K_eff} / K_eff` quantile). Passing logits through the quintic Hermite collar
+     `g_d = psi_C2(clamp(2.5 * sigmoid(z_d) - 1.25, 0, 1))` guarantees exact `0.0` for `z_d <= 0`
+     (early exit), exact `1.0` for `z_d >= ln(9)`, and continuous 1st & 2nd spatial derivatives.
+     Over the training collar (`z_d > -1.2`), `Delta_f_d` minimizes the Tikhonov-compensated loss:
+         I[g_d > 0] * ||g_d * Delta_f_d - r_{d-1}||_2^2 + lam_collar * (1 - g_d)^2 * ||Delta_f_d||_2^2
+     eliminating `(1 - g_d)` collar attenuation without `1 / g_d` inverse-gate blowups.
+  2. Subspace-Inherited 3-Way Multi-Scale Basis + Exact Nested Skipping:
+     Splits hidden channels into `1/4 sin(omega_d z)` wavelets, `1/4 SiLU(omega_d z) / sqrt(omega_d)`
+     unbounded steepened hinges, and `1/2 SiLU(z)` smooth context (`omega_d = freq_base^d`), with a
+     zero-initialized readout (`0.0` function jump at birth).
+  3. Optional Dynamic Growth (`ConflictMonitor`) & ROI-Safe Zero-Sync GPU Execution:
+     When `init_levels < max_levels`, subdivides only when within-batch gradient conflict (`>= 0.78`)
+     co-occurs with leptokurtic residual concentration (`kurtosis >= 4.2`, vs universal `3.0` on noise).
+     On CUDA, `forward_mode="auto"` uses `CUDAGraph` replay with pre-capture capacity calibration, while
+     `query_roi(x)` / `forward(x, exact=True)` guarantees zero token dropping on non-stationary ROI queries.
 """
 
 from __future__ import annotations
@@ -48,6 +53,7 @@ from manifold_amr.conflict import (
     effective_output_dim,
 )
 from manifold_amr.gates import LocalizedZoomGate
+from manifold_amr.router import C2PrototypePatchRouter
 
 
 @dataclass
@@ -150,8 +156,8 @@ class RefinementCore(nn.Module):
       - `1/4` Steepened unbounded hinges `SiLU(omega_d * z) / sqrt(omega_d)` for stiff unilateral contact kinks & shock cliffs,
       - `1/2` Smooth context `SiLU(z)` for parent coupling and large-amplitude impulses.
     Initializes `proj_x` on `omega_d`-scaled channels proportional to `1 / (omega_d * sqrt(in_dim))`
-    so initial pre-activations stay well-conditioned (`O(0.6)`) across all depths without phase-wrapping noise.
-    Zero-initializes `head` so subdivision is 100% function-preserving at birth.
+    so initial pre-activations stay inside the monotone half-period (`O(0.65)`) without phase-wrapping
+    non-periodic shocks. Zero-initializes `head` so subdivision is 100% function-preserving at birth.
     """
 
     def __init__(
@@ -219,127 +225,170 @@ class RefinementCore(nn.Module):
         return float(flops)
 
 
-class C2PrototypePatchRouter(nn.Module):
+class NeuralAMRHead(nn.Module):
     """
-    Collapse-free, C^2-smooth spherical prototype partition-of-unity router for Lateral Multi-Patch
-    Tree-AMR (`sum_{m=1}^M pi_m(x, h_{d-1}) == 1` everywhere, zero Switch load-balancing loss):
-      - Smoothly normalizes `[x, layer_norm(h_{d-1})]` via `rsqrt(||u||^2 + 1e-3)` (C^inf at 0).
-      - Evaluates cosine similarity `s_m = temp * <u_hat, c_m>` against `M` k-means++/EMA prototypes.
-      - Passes margin above smooth `logsumexp` through the C^2 quintic Hermite collar `psi_C2`,
-        preserving exact `0.0` early skip on trailing patches while keeping 1st and 2nd spatial
-        derivatives continuous everywhere across patch seams.
+    Drop-in C^2-gated local multi-scale refinement head (`g_1 * Delta_f_1`) for attaching
+    Manifold-AMR onto any global backbone (e.g., `Transolver`, `Transolver-3`, `PointNet`, GNNs):
+
+        y(x) = y_backbone(x) + head(x, h_backbone)
+
+    Uses the exact same Wilson-Hilferty `chi^2_{K_eff}` self-supervised error gate and
+    Tikhonov-damped collar objective as `NeuralAMRNet`, executing `Delta_f_1` during `eval()`
+    strictly on active vertices/tokens where `g_1(x, h_backbone) > 0`.
     """
 
-    prototypes: torch.Tensor
-    _temp_buf: torch.Tensor
+    _ema_parent_mse_buf: torch.Tensor
+    _has_ema_buf: torch.Tensor
 
     def __init__(
         self,
         in_dim: int,
         feat_dim: int,
-        num_patches: int,
-        temp: float = 2.2,
-        lse_beta: float = 3.0,
-        margin_extra: float = 0.45,
-        ema_decay: float = 0.998,
+        out_dim: int,
+        width: int = 64,
+        num_blocks: int = 2,
+        gate_hidden: int = 32,
+        freq_scale: float = 2.2,
+        tau_refine: float = 1.65,
+        lam_collar: float = 0.10,
+        gate_init_bias: float = 0.5,
     ):
         super().__init__()
         self.in_dim = in_dim
         self.feat_dim = feat_dim
-        self.total_dim = in_dim + feat_dim
-        self.num_patches = num_patches
-        self.lse_beta = lse_beta
-        self.margin_extra = margin_extra
-        self.ema_decay = ema_decay
+        self.out_dim = out_dim
+        self.tau_refine = tau_refine
+        self.lam_collar = lam_collar
 
-        init_p = torch.randn(num_patches, self.total_dim)
-        if num_patches <= self.total_dim:
-            q, _ = torch.linalg.qr(init_p.t(), mode="reduced")
-            init_p = q.t().contiguous()
-        init_p = init_p / init_p.norm(dim=-1, keepdim=True).clamp_min(1e-6)
-        self.register_buffer("prototypes", init_p)
-        self.register_buffer("_temp_buf", torch.tensor(float(temp), dtype=torch.float32))
+        self.gate = LocalizedZoomGate(
+            in_dim=in_dim,
+            feat_dim=feat_dim,
+            hidden_dim=gate_hidden,
+            init_bias=gate_init_bias,
+        )
+        self.core = RefinementCore(
+            in_dim=in_dim,
+            prev_width=feat_dim,
+            out_dim=out_dim,
+            width=width,
+            num_blocks=num_blocks,
+            freq_scale=freq_scale,
+        )
+        self.register_buffer("_ema_parent_mse_buf", torch.tensor(0.0, dtype=torch.float32))
+        self.register_buffer("_has_ema_buf", torch.tensor(False, dtype=torch.bool))
 
-    @property
-    def temp(self) -> float:
-        return float(self._temp_buf.item())
+    def forward(
+        self,
+        x: torch.Tensor,
+        h_backbone: torch.Tensor,
+        mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Returns the gated local residual correction `g_1 * Delta_f_1` with shape `(..., out_dim)`."""
+        lead_shape = x.shape[:-1]
+        xf = x.reshape(-1, self.in_dim)
+        hf = h_backbone.reshape(-1, self.feat_dim).detach()
+        n_tot = xf.size(0)
+        if n_tot == 0:
+            return torch.empty(*lead_shape, self.out_dim, dtype=x.dtype, device=x.device)
 
-    @staticmethod
-    def encode_pair(x: torch.Tensor, h_prev: torch.Tensor | None, feat_dim: int) -> torch.Tensor:
-        u_x = x * torch.rsqrt((x * x).sum(dim=-1, keepdim=True) + 0.25)
-        if h_prev is not None and feat_dim > 0:
-            u_h = h_prev * torch.rsqrt((h_prev * h_prev).sum(dim=-1, keepdim=True) + 0.25)
-            feat = torch.cat([0.8660254 * u_x, 0.5 * u_h], dim=-1)
-            return feat * torch.rsqrt((feat * feat).sum(dim=-1, keepdim=True) + 1e-6)
-        return u_x
+        g1, _ = self.gate(xf, hf)
+        if not self.training:
+            valid = mask.reshape(-1).bool() if mask is not None else None
+            active = (g1.squeeze(-1) > 0.0) & valid if valid is not None else (g1.squeeze(-1) > 0.0)
+            corr = torch.zeros((n_tot, self.out_dim), dtype=x.dtype, device=x.device)
+            if bool(active.any()):
+                dy = self.core(xf[active], hf[active])[0]
+                corr[active] = (g1[active] * dy).to(x.dtype)
+            return corr.reshape(*lead_shape, self.out_dim)
 
-    def encode_unit(self, x: torch.Tensor, h_prev: torch.Tensor | None) -> torch.Tensor:
-        return self.encode_pair(x, h_prev, self.feat_dim)
+        dy_all = self.core(xf, hf)[0]
+        corr_all = (g1 * dy_all).to(x.dtype)
+        if mask is not None:
+            corr_all = corr_all * mask.reshape(-1, 1).to(x.dtype)
+        return corr_all.reshape(*lead_shape, self.out_dim)
+
+    def compute_loss(
+        self,
+        x: torch.Tensor,
+        h_backbone: torch.Tensor,
+        y_backbone: torch.Tensor,
+        y_target: torch.Tensor,
+        sample_weights: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """
+        Computes the unified self-supervised gate BCE + Tikhonov-damped collar refinement loss,
+        returning `(head_loss, y_refined)` with parent predictions/features decoupled via stop-gradient.
+        """
+        lead_shape = y_backbone.shape[:-1]
+        xf = x.reshape(-1, self.in_dim)
+        hf = h_backbone.detach().reshape(-1, self.feat_dim)
+        yp = y_backbone.detach().reshape(-1, self.out_dim)
+        yt = y_target.reshape(-1, self.out_dim)
+        n_tot = xf.size(0)
+
+        sw = (
+            sample_weights.reshape(-1).to(dtype=xf.dtype, device=xf.device)
+            if sample_weights is not None
+            else None
+        )
+        valid_m = (sw > 0.0) if sw is not None else torch.ones(n_tot, dtype=torch.bool, device=xf.device)
+        if not bool(valid_m.any()):
+            zero = xf.sum() * 0.0
+            return zero, y_backbone
+
+        err_ch = (yp - yt) ** 2
+        err_sq = err_ch.mean(dim=-1)
+        if sw is not None:
+            batch_mse = float(((sw * err_sq).sum() / (sw.sum() + 1e-8)).item())
+        else:
+            batch_mse = float(err_sq.mean().item())
+
+        if self.training:
+            if not bool(self._has_ema_buf.item()):
+                self._has_ema_buf.fill_(True)
+                self._ema_parent_mse_buf.fill_(batch_mse)
+            else:
+                prev = float(self._ema_parent_mse_buf.item())
+                self._ema_parent_mse_buf.fill_(0.90 * prev + 0.10 * batch_mse)
+        ref_mse = float(self._ema_parent_mse_buf.item()) if bool(self._has_ema_buf.item()) else batch_mse
+
+        g1, z1 = self.gate(xf, hf)
+        k_eff = effective_output_dim(err_ch, sample_weights=sw)
+        tau_eff = calibrated_tau_eff(self.tau_refine, k_eff)
+        err_target = (err_sq > (tau_eff * ref_mse)).to(z1.dtype)
+        pos_w = torch.tensor(2.0, device=z1.device, dtype=z1.dtype)
+        bce_vec = F.binary_cross_entropy_with_logits(z1.squeeze(-1), err_target, pos_weight=pos_w, reduction="none")
+        gate_bce = ((sw * bce_vec).sum() / (sw.sum() + 1e-8)) if sw is not None else bce_vec.mean()
+
+        collar_m = (z1.detach().squeeze(-1) > -1.2) & valid_m
+        dy = self.core(xf, hf)[0]
+        res = yt - yp
+        g_det = g1.detach()
+        open_f = (g_det > 0.0).to(dy.dtype)
+        fit_sq = (open_f * ((g_det * dy - res) ** 2)).mean(dim=-1)
+        damp_sq = (self.lam_collar * ((1.0 - g_det) ** 2) * (dy ** 2)).mean(dim=-1)
+        w_col = torch.sigmoid(z1.detach().squeeze(-1)) * collar_m.to(dy.dtype)
+        if sw is not None:
+            w_col = w_col * sw
+        core_loss = (w_col * (fit_sq + damp_sq)).sum() / (w_col.sum() + 1e-6)
+
+        y_ref = (yp + g_det * dy).reshape(*lead_shape, self.out_dim)
+        return core_loss + 0.25 * gate_bce, y_ref
 
     @torch.no_grad()
-    def init_kmeans_plusplus(self, u_samples: torch.Tensor) -> None:
-        """Seeds the `M` spherical prototypes on distinct active-pocket clusters via k-means++ and calibrates `temp`."""
-        N = u_samples.size(0)
-        if N < self.num_patches:
-            return
-        u = u_samples / u_samples.norm(dim=-1, keepdim=True).clamp_min(1e-6)
-        centers = torch.empty_like(self.prototypes)
-        # Deterministic max-energy first center for reproducibility across workers
-        c0_idx = int((u * u).sum(dim=-1).argmax().item())
-        centers[0] = u[c0_idx]
-        min_dist_sq = (2.0 - 2.0 * (u @ centers[0:1].t()).squeeze(-1)).clamp_min(0.0)
+    def zoom_rate(self, x: torch.Tensor, h_backbone: torch.Tensor, mask: torch.Tensor | None = None) -> float:
+        xf = x.reshape(-1, self.in_dim)
+        hf = h_backbone.reshape(-1, self.feat_dim)
+        g1, _ = self.gate(xf, hf)
+        open_m = g1.squeeze(-1) > 0.0
+        if mask is not None:
+            vm = mask.reshape(-1).bool()
+            denom = float(vm.float().sum().item())
+            return float((open_m & vm).float().sum().item()) / max(1.0, denom)
+        return float(open_m.float().mean().item()) if xf.size(0) > 0 else 0.0
 
-        for m in range(1, self.num_patches):
-            next_idx = int(min_dist_sq.argmax().item())
-            centers[m] = u[next_idx]
-            d_new = (2.0 - 2.0 * (u @ centers[m : m + 1].t()).squeeze(-1)).clamp_min(0.0)
-            min_dist_sq = torch.minimum(min_dist_sq, d_new)
-
-        # Two spherical Lloyd refinement steps on the active batch
-        for _ in range(2):
-            assign = (u @ centers.t()).argmax(dim=-1)
-            for m in range(self.num_patches):
-                sel = assign == m
-                if sel.any():
-                    c_mean = u[sel].mean(dim=0)
-                    centers[m] = c_mean / c_mean.norm().clamp_min(1e-6)
-
-        self.prototypes.copy_(centers)
-        if self.num_patches >= 2:
-            sims = u @ centers.t()
-            top2 = sims.topk(k=2, dim=-1).values
-            med_gap = float((top2[:, 0] - top2[:, 1]).median().item())
-            delta = (math.log(float(self.num_patches)) / self.lse_beta) + self.margin_extra
-            cal_temp = min(max(1.15 * delta / max(med_gap, 0.06), 2.2), 14.0)
-            self._temp_buf.fill_(cal_temp)
-
-    @torch.no_grad()
-    def update_ema(self, x: torch.Tensor, h_prev: torch.Tensor | None, pi: torch.Tensor) -> None:
-        if x.size(0) < self.num_patches:
-            return
-        u = self.encode_unit(x, h_prev)
-        mass = pi.sum(dim=0)  # (M,)
-        active_m = mass > 1.0
-        if not active_m.any():
-            return
-        target = (pi.t() @ u) / mass.unsqueeze(-1).clamp_min(1e-6)
-        target = target / target.norm(dim=-1, keepdim=True).clamp_min(1e-6)
-        upd = self.ema_decay * self.prototypes + (1.0 - self.ema_decay) * target
-        upd = upd / upd.norm(dim=-1, keepdim=True).clamp_min(1e-6)
-        self.prototypes.copy_(torch.where(active_m.unsqueeze(-1), upd, self.prototypes))
-
-    def forward(self, x: torch.Tensor, h_prev: torch.Tensor | None = None) -> torch.Tensor:
-        u = self.encode_unit(x, h_prev)
-        p = self.prototypes * torch.rsqrt((self.prototypes * self.prototypes).sum(dim=-1, keepdim=True) + 1e-12)
-        scores = self._temp_buf.to(dtype=u.dtype) * (u @ p.t())
-        s_lse = torch.logsumexp(self.lse_beta * scores, dim=-1, keepdim=True) / self.lse_beta
-        delta = (math.log(float(self.num_patches)) / self.lse_beta) + self.margin_extra
-        t = ((scores - s_lse + delta) / delta).clamp(0.0, 1.0)
-        w_raw = t * t * t * (10.0 + t * (-15.0 + 6.0 * t))
-        return w_raw / w_raw.sum(dim=-1, keepdim=True).clamp_min(1e-8)
-
-    def flops_per_sample(self) -> float:
-        return float(2 * self.num_patches * self.total_dim)
+    def flops_per_sample(self, zoom_rate: float = 0.0) -> float:
+        return float(self.gate.flops_per_sample() + zoom_rate * self.core.flops_per_sample())
 
 
 class RefinementLevel(nn.Module):
@@ -412,15 +461,18 @@ class RefinementLevel(nn.Module):
     def sync_cached_zoom_cap(self) -> None:
         self._cached_zoom_cap = min(max(float(self._max_zoom_rate_buf.item()), 0.05), 1.0)
 
+    def set_zoom_cap(self, cap: float) -> None:
+        clamped = min(max(float(cap), 0.03), 1.0)
+        self._cached_zoom_cap = clamped
+        self._max_zoom_rate_buf.fill_(clamped)
+
     def update_zoom_cap(self, batch_open_rate: float) -> None:
         padded = min(max(1.35 * batch_open_rate, 0.06), 1.0)
         if self._cached_zoom_cap >= 0.999 and self.epochs_trained <= 1:
             new_cap = padded
         else:
             new_cap = max(padded, 0.992 * self._cached_zoom_cap)
-        new_cap = min(max(new_cap, 0.06), 1.0)
-        self._cached_zoom_cap = new_cap
-        self._max_zoom_rate_buf.fill_(new_cap)
+        self.set_zoom_cap(max(new_cap, 0.06))
 
     @torch.no_grad()
     def branch_laterally(
@@ -433,7 +485,6 @@ class RefinementLevel(nn.Module):
         Clones `self.core` into `M - 1` sibling patches (`self.patches[0]` aliases `self.core`)
         under a C^2 partition-of-unity router (`sum_m pi_m == 1`), guaranteeing an exact `0.0`
         output & feature jump at split time while breaking gradient symmetry across clusters.
-        Returns the `M - 1` newly allocated `RefinementCore` modules for optimizer registration.
         """
         if num_patches <= 1 or self.patches is not None:
             return []
@@ -497,23 +548,19 @@ class RefinementLevel(nn.Module):
         sparse_dispatch: bool = True,
         update_router_ema: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, float]:
-        """
-        Evaluates either the single `RefinementCore` or the `M`-patch `C2PrototypePatchRouter` mixture.
-        Returns `(dy, h_next, avg_core_flops_per_eval_sample)`.
-        """
         if self.patches is None or self.patch_router is None:
             dy, h_next = self.core(x, h_prev)
             return dy, h_next, self.core.flops_per_sample()
 
-        N = x.size(0)
-        if N == 0:
+        n_pts = x.size(0)
+        if n_pts == 0:
             return (
                 torch.empty(0, self.out_dim, device=x.device, dtype=x.dtype),
                 torch.empty(0, self.core.width, device=x.device, dtype=x.dtype),
                 0.0,
             )
 
-        pi = self.patch_router(x, h_prev)  # (N, M)
+        pi = self.patch_router(x, h_prev)
         if update_router_ema and self.training:
             self.patch_router.update_ema(x.detach(), h_prev.detach(), pi.detach())
 
@@ -521,9 +568,8 @@ class RefinementLevel(nn.Module):
         router_fl = self.patch_router.flops_per_sample()
 
         if not sparse_dispatch:
-            # Zero-sync static-shape evaluation for CUDA / torch.compile
-            dy_acc = torch.zeros(N, self.out_dim, device=x.device, dtype=x.dtype)
-            h_acc = torch.zeros(N, self.core.width, device=x.device, dtype=x.dtype)
+            dy_acc = torch.zeros(n_pts, self.out_dim, device=x.device, dtype=x.dtype)
+            h_acc = torch.zeros(n_pts, self.core.width, device=x.device, dtype=x.dtype)
             for m_idx, p_core in enumerate(self.patches):
                 assert isinstance(p_core, RefinementCore)
                 wm = pi[:, m_idx : m_idx + 1]
@@ -532,8 +578,8 @@ class RefinementLevel(nn.Module):
                 h_acc = h_acc + wm * h_m
             return dy_acc, h_acc, router_fl + float(len(self.patches)) * core_fl
 
-        dy_acc = torch.zeros(N, self.out_dim, device=x.device, dtype=x.dtype)
-        h_acc = torch.zeros(N, self.core.width, device=x.device, dtype=x.dtype)
+        dy_acc = torch.zeros(n_pts, self.out_dim, device=x.device, dtype=x.dtype)
+        h_acc = torch.zeros(n_pts, self.core.width, device=x.device, dtype=x.dtype)
         active_patch_frac = 0.0
         for m_idx, p_core in enumerate(self.patches):
             assert isinstance(p_core, RefinementCore)
@@ -541,7 +587,7 @@ class RefinementLevel(nn.Module):
             n_m = int(m_mask.sum().item())
             if n_m == 0:
                 continue
-            active_patch_frac += n_m / float(N)
+            active_patch_frac += n_m / float(n_pts)
             wm = pi[m_mask, m_idx : m_idx + 1]
             dy_m, h_m = p_core(x[m_mask], h_prev[m_mask])
             dy_acc[m_mask] = dy_acc[m_mask] + wm * dy_m
@@ -552,17 +598,18 @@ class RefinementLevel(nn.Module):
 
 class NeuralAMRNet(nn.Module):
     """
-    Self-Refining Neural Adaptive Mesh Network (`NeuralAMR` / `Manifold Tree-AMR`).
+    Manifold-Localized Neural Adaptive Mesh Network (`NeuralAMRNet`).
 
-    Supports:
-      - `detach_coarse=True` (default): decouples parent trunk/features via stop-gradient `sg(.)`.
-      - `gate_mode="error_indicator"` (default): self-supervised a-posteriori BCE error gating
-        with Wilson-Hilferty `chi^2_{K_eff}` threshold calibration across any `out_dim >= 1`.
-      - `max_patches_per_level=1` (default; set e.g. `4` for multi-contact Tree-AMR): spawns `M`
-        C^2-smooth prototype-routed lateral specialist patches when within-pocket conflict remains
-        high without leptokurtic single-spike concentration.
-      - `forward_mode="auto"` (`"auto" | "dynamic" | "masked_dense" | "static_topk"`): eliminates
-        CUDA host-device synchronizations on GPUs while preserving CPU early-exit speedups.
+    Modes of operation:
+      - **Fixed-Depth Hierarchy (`init_levels = max_levels`):** All `L` refinement levels exist
+        from initialization with zero `ConflictMonitor` hooks and zero mid-training optimizer
+        surgery — trains with any standard PyTorch optimizer loop (`loss, pred = model.compute_training_loss(x, y)`).
+      - **Self-Refining Dynamic AMR (`init_levels = 0`, default):** Starts with `CoarseTrunk` (`d = 0`)
+        and spawns deeper levels (and optional lateral patches when `max_patches_per_level > 1`)
+        autonomously when `ConflictMonitor` detects persistent gradient conflict + localized kurtosis.
+      - **ROI-Safe GPU Inference (`forward_mode="auto"` + `query_roi`):** Uses `CUDAGraph` replay
+        with pre-capture capacity calibration on stationary batches, while `query_roi(x)` or
+        `forward(x, exact=True)` guarantees zero token dropping on concentrated ROI queries.
     """
 
     _frontier_epochs_buf: torch.Tensor
@@ -578,8 +625,10 @@ class NeuralAMRNet(nn.Module):
         gate_hidden: int = 20,
         freq_base: float = 2.2,
         max_levels: int = 2,
+        init_levels: int = 0,
         max_patches_per_level: int = 1,
         tau_refine: float = 1.65,
+        lam_collar: float = 0.10,
         alpha_cost: float = 0.25,
         child_weight_decay: float = 3e-3,
         ramp_epochs: int = 10,
@@ -596,6 +645,8 @@ class NeuralAMRNet(nn.Module):
             raise ValueError(
                 f"Unsupported forward_mode={forward_mode!r}; expected 'auto', 'dynamic', 'masked_dense', or 'static_topk'."
             )
+        if init_levels < 0 or init_levels > max_levels:
+            raise ValueError(f"Expected 0 <= init_levels <= max_levels ({max_levels}), got init_levels={init_levels}.")
 
         self.in_dim = in_dim
         self.out_dim = out_dim
@@ -606,8 +657,10 @@ class NeuralAMRNet(nn.Module):
         self.gate_hidden = gate_hidden
         self.freq_base = freq_base
         self.max_levels = max_levels
+        self.init_levels = init_levels
         self.max_patches_per_level = max(1, int(max_patches_per_level))
         self.tau_refine = tau_refine
+        self.lam_collar = lam_collar
         self.alpha_cost = alpha_cost
         self.child_weight_decay = child_weight_decay
         self.ramp_epochs = ramp_epochs
@@ -622,14 +675,70 @@ class NeuralAMRNet(nn.Module):
         self.levels = nn.ModuleList()
         self.register_buffer("_frontier_epochs_buf", torch.tensor(0, dtype=torch.long))
 
-        self.conflict_monitor = ConflictMonitor(self.coarse)
+        self.conflict_monitor: ConflictMonitor | None = None
         self._last_frontier_sq_err: torch.Tensor | None = None
         self._last_frontier_weights: torch.Tensor | None = None
         self._last_frontier_unit_feats: torch.Tensor | None = None
         self.subdivision_log: list[dict[str, Any]] = []
 
+        for _ in range(init_levels):
+            self.subdivide()
+
+        self._refresh_conflict_monitor()
+
+    def _needs_growth_monitor(self) -> bool:
+        if len(self.levels) < self.max_levels:
+            return True
+        if self.max_patches_per_level > 1 and len(self.levels) >= 1:
+            lvl0 = self.levels[-1]
+            if isinstance(lvl0, RefinementLevel) and lvl0.depth == 1 and lvl0.num_patches == 1:
+                return True
+        return False
+
+    def _refresh_conflict_monitor(self) -> None:
+        if self.conflict_monitor is not None:
+            self.conflict_monitor.remove()
+            self.conflict_monitor = None
+        if self._needs_growth_monitor():
+            self.conflict_monitor = ConflictMonitor(self._frontier_module())
+
     def invalidate_cuda_graphs(self) -> None:
         self._cuda_graph_cache.clear()
+
+    def reset_zoom_caps(self, cap: float = 1.0) -> None:
+        """Resets static top-k capacity caps across all levels (e.g., to `1.0` prior to non-stationary ROI sweeps)."""
+        for lvl in self.levels:
+            assert isinstance(lvl, RefinementLevel)
+            lvl.set_zoom_cap(cap)
+        self.invalidate_cuda_graphs()
+
+    @torch.no_grad()
+    def _ensure_zoom_caps_cover(self, x_flat: torch.Tensor) -> None:
+        """
+        Pre-capture safety check: ensures every level's `zoom_cap` covers at least the active open fraction
+        of `x_flat` (with a 1.15x margin) so capturing a `CUDAGraph` on a concentrated ROI batch never drops tokens.
+        """
+        n_tot = x_flat.size(0)
+        if n_tot == 0 or len(self.levels) == 0:
+            return
+        _, h_act = self.coarse(x_flat)
+        act_idx = torch.arange(n_tot, device=x_flat.device)
+        for lvl in self.levels:
+            assert isinstance(lvl, RefinementLevel)
+            n_reach = act_idx.numel()
+            if n_reach == 0:
+                break
+            x_sub = x_flat.index_select(0, act_idx)
+            g_d, _, _ = lvl.eval_gate(x_sub, h_act)
+            open_mask = g_d.squeeze(-1) > 0.0
+            n_open = int(open_mask.sum().item())
+            obs_rate = n_open / float(n_reach)
+            if obs_rate > lvl.zoom_cap:
+                lvl.set_zoom_cap(min(1.0, 1.15 * obs_rate))
+            if n_open == 0:
+                break
+            act_idx = act_idx[open_mask]
+            _, h_act, _ = lvl.eval_core(x_sub[open_mask], h_act[open_mask], sparse_dispatch=False)
 
     def train(self, mode: bool = True) -> NeuralAMRNet:
         if mode:
@@ -661,7 +770,7 @@ class NeuralAMRNet(nn.Module):
         assert isinstance(last, RefinementLevel)
         return last.patches if last.patches is not None else last.core
 
-    def step_epoch(self):
+    def step_epoch(self) -> None:
         self._frontier_epochs_buf.add_(1)
         for lvl in self.levels:
             assert isinstance(lvl, RefinementLevel)
@@ -710,10 +819,8 @@ class NeuralAMRNet(nn.Module):
 
         while len(self.levels) < target_levels:
             self.subdivide()
-
-        if len(self.levels) > target_levels:
-            while len(self.levels) > target_levels:
-                del self.levels[-1]
+        while len(self.levels) > target_levels:
+            del self.levels[-1]
 
         for l_idx in range(target_levels):
             lvl = self.levels[l_idx]
@@ -727,13 +834,11 @@ class NeuralAMRNet(nn.Module):
                 lvl.patches = None
                 lvl.patch_router = None
 
-            # Backwards compatibility for pre-v0.3 checkpoints lacking _max_zoom_rate_buf
             zoom_key = f"{lvl_prefix}{l_idx}._max_zoom_rate_buf"
             if zoom_key not in state_dict:
                 state_dict[zoom_key] = lvl._max_zoom_rate_buf.clone()
 
-        self.conflict_monitor.remove()
-        self.conflict_monitor = ConflictMonitor(self._frontier_module())
+        self._refresh_conflict_monitor()
 
         super()._load_from_state_dict(
             state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
@@ -774,8 +879,7 @@ class NeuralAMRNet(nn.Module):
 
         self.levels.append(lvl)
         self.invalidate_cuda_graphs()
-        self.conflict_monitor.remove()
-        self.conflict_monitor = ConflictMonitor(lvl.core)
+        self._refresh_conflict_monitor()
         self._frontier_epochs = 0
         self._last_frontier_unit_feats = None
 
@@ -841,8 +945,7 @@ class NeuralAMRNet(nn.Module):
 
         assert lvl.patches is not None
         self.invalidate_cuda_graphs()
-        self.conflict_monitor.remove()
-        self.conflict_monitor = ConflictMonitor(lvl.patches)
+        self._refresh_conflict_monitor()
         self._frontier_epochs = 0
 
         if optimizer is not None:
@@ -901,16 +1004,17 @@ class NeuralAMRNet(nn.Module):
         min_epochs_before_split: int = 24,
         min_conflict_ratio: float = 0.78,
         min_error_kurtosis: float = 4.2,
+        total_epochs: int | None = None,
     ) -> bool:
-        if self._frontier_epochs < min_epochs_before_split:
+        if self.conflict_monitor is None or self._frontier_epochs < min_epochs_before_split:
+            return False
+        if total_epochs is not None and epoch > total_epochs - max(4, total_epochs // 8):
             return False
         stats = self.conflict_monitor.stats()
         if stats.steps_recorded < 5 or stats.conflict_ratio < min_conflict_ratio:
             return False
 
-        # 1. At d == 1 with Tree-AMR enabled (max_patches_per_level > 1):
-        #    High conflict without an extreme 1D singular spike (< 3 * min_error_kurtosis, or at max_levels)
-        #    indicates disjoint stiff/contact regimes pulling a single patch in opposing directions -> Lateral Split (1 -> M).
+        # 1. Optional Lateral Split (1 -> M) when multi-patch Tree-AMR is explicitly enabled (`max_patches_per_level > 1`)
         if len(self.levels) >= 1 and self.max_patches_per_level > 1:
             frontier = self.levels[-1]
             assert isinstance(frontier, RefinementLevel)
@@ -964,32 +1068,28 @@ class NeuralAMRNet(nn.Module):
         sample_weights: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """
-        Computes multi-resolution AMR training objective on inputs `x` of shape `(..., in_dim)`
+        Computes decoupled multi-resolution AMR training objective on inputs `x` of shape `(..., in_dim)`
         and targets `y` of shape `(..., out_dim)`.
         """
         lead_shape = x.shape[:-1]
         x_flat = x.reshape(-1, self.in_dim)
         y_flat = y.reshape(-1, self.out_dim)
-        B = x_flat.size(0)
+        batch_n = x_flat.size(0)
 
         if sample_weights is not None:
             sw = sample_weights.reshape(-1).to(dtype=x_flat.dtype, device=x_flat.device)
-            if sw.numel() != B:
-                raise ValueError(f"sample_weights has {sw.numel()} elements, expected {B}.")
+            if sw.numel() != batch_n:
+                raise ValueError(f"sample_weights has {sw.numel()} elements, expected {batch_n}.")
         else:
             sw = None
 
-        if len(self.levels) == 0:
+        if len(self.levels) == 0 and self.conflict_monitor is not None:
             self.conflict_monitor.prepare_batch(sw)
 
         y_0, h_0 = self.coarse(x_flat)
         err0_ch = (y_0 - y_flat) ** 2
         err0_sq = err0_ch.mean(dim=-1)
-
-        if sw is not None:
-            loss_0 = (sw * err0_sq).sum() / (sw.sum() + 1e-8)
-        else:
-            loss_0 = err0_sq.mean()
+        loss_0 = (sw * err0_sq).sum() / (sw.sum() + 1e-8) if sw is not None else err0_sq.mean()
 
         if len(self.levels) == 0:
             self._last_frontier_sq_err = err0_ch.detach()
@@ -999,11 +1099,12 @@ class NeuralAMRNet(nn.Module):
         if self.gate_mode == "cost_penalized":
             y_curr = y_0
             h_curr = h_0
-            cum_g = torch.ones(B, 1, device=x_flat.device, dtype=x_flat.dtype)
-            active_m = torch.ones(B, dtype=torch.bool, device=x_flat.device)
+            cum_g = torch.ones(batch_n, 1, device=x_flat.device, dtype=x_flat.dtype)
+            active_m = torch.ones(batch_n, dtype=torch.bool, device=x_flat.device)
             gate_penalties = torch.zeros((), device=x_flat.device, dtype=x_flat.dtype)
             base_scale = loss_0.detach()
-            self.conflict_monitor.prepare_batch(sw)
+            if self.conflict_monitor is not None:
+                self.conflict_monitor.prepare_batch(sw)
 
             for lvl in self.levels:
                 assert isinstance(lvl, RefinementLevel)
@@ -1034,8 +1135,8 @@ class NeuralAMRNet(nn.Module):
         total_loss = loss_0
         y_curr = y_0
         h_curr = h_0
-        active_idx = torch.arange(B, device=x_flat.device)
-        cum_g_act = torch.ones(B, 1, device=x_flat.device, dtype=x_flat.dtype)
+        active_idx = torch.arange(batch_n, device=x_flat.device)
+        cum_g_act = torch.ones(batch_n, 1, device=x_flat.device, dtype=x_flat.dtype)
         frontier_err_ch = err0_ch
         frontier_w = sw
         frontier_lvl = self.levels[-1]
@@ -1062,24 +1163,13 @@ class NeuralAMRNet(nn.Module):
 
             if self.training:
                 prev_ema = lvl.ema_parent_mse
-                if prev_ema is None:
-                    lvl.ema_parent_mse = batch_parent_mse
-                else:
-                    lvl.ema_parent_mse = 0.85 * prev_ema + 0.15 * batch_parent_mse
+                lvl.ema_parent_mse = batch_parent_mse if prev_ema is None else (0.85 * prev_ema + 0.15 * batch_parent_mse)
             ref_mse = lvl.ema_parent_mse if lvl.ema_parent_mse is not None else batch_parent_mse
 
             g_d, z_d, _ = lvl.eval_gate(x_sub, h_parent_sub.detach())
             if self.training and not lvl.always_open:
                 cond_open = float((g_d.detach().squeeze(-1) > 0.0).float().mean().item())
                 lvl.update_zoom_cap(cond_open)
-
-            # Once d=1 warms up, relieve CoarseTrunk from chasing extreme g_1->1 impact outliers while keeping macro anchor
-            if lvl.depth == 1 and not lvl.always_open and lvl.epochs_trained > 0 and x_sub.size(0) == B:
-                ramp_1 = min(1.0, lvl.epochs_trained / float(max(1, lvl.ramp_epochs)))
-                coarse_w = 1.0 - 0.65 * ramp_1 * g_d.detach().squeeze(-1)
-                cw = sw * coarse_w if sw is not None else coarse_w
-                loss_0_relieved = (cw * err0_sq).sum() / (cw.sum() + 1e-8)
-                total_loss = total_loss - loss_0 + loss_0_relieved
 
             if not lvl.always_open and lvl.gate is not None:
                 k_eff = effective_output_dim(parent_err_ch_det, sample_weights=sw_sub)
@@ -1116,7 +1206,7 @@ class NeuralAMRNet(nn.Module):
             eff_g_tr = (g_parent_sub[train_mask] * g_d[train_mask]).detach()
             w_tr = sample_w[train_mask]
 
-            if lvl is frontier_lvl:
+            if lvl is frontier_lvl and self.conflict_monitor is not None:
                 self.conflict_monitor.prepare_batch(w_tr)
                 reached_frontier = True
                 if self.max_patches_per_level > 1 and lvl.depth == 1 and lvl.num_patches == 1:
@@ -1132,7 +1222,6 @@ class NeuralAMRNet(nn.Module):
                                 cat_u = torch.cat([self._last_frontier_unit_feats, uf], dim=0)
                                 self._last_frontier_unit_feats = cat_u[-512:].detach()
 
-            # Use dense zero-sync patch evaluation when M > 1 so ConflictMonitor hooks see full batch size
             use_sparse = (lvl.num_patches == 1) and (not x_tr_sub.is_cuda)
             dy_d, h_next_tr, _ = lvl.eval_core(
                 x_tr_sub, h_tr_sub, sparse_dispatch=use_sparse, update_router_ema=True
@@ -1141,9 +1230,8 @@ class NeuralAMRNet(nn.Module):
             g_loc = g_d[train_mask].detach()
             open_f = (g_loc > 0.0).to(dy_d.dtype)
 
-            lam_collar = 0.10
             fit_sq = (open_f * ((g_loc * dy_d - target_res) ** 2)).mean(dim=-1)
-            damp_sq = (lam_collar * ((1.0 - g_loc) ** 2) * (dy_d ** 2)).mean(dim=-1)
+            damp_sq = (self.lam_collar * ((1.0 - g_loc) ** 2) * (dy_d ** 2)).mean(dim=-1)
             core_loss = (w_tr * (fit_sq + damp_sq)).sum() / (w_tr.sum() + 1e-6)
             total_loss = total_loss + core_loss
 
@@ -1164,14 +1252,14 @@ class NeuralAMRNet(nn.Module):
                 frontier_w = sw_sub
                 active_idx = active_idx[:0]
 
-        if not reached_frontier:
+        if not reached_frontier and self.conflict_monitor is not None:
             self.conflict_monitor.prepare_batch(None)
 
         self._last_frontier_sq_err = frontier_err_ch.detach()
         self._last_frontier_weights = frontier_w.detach() if frontier_w is not None else None
         return total_loss, y_curr.reshape(*lead_shape, self.out_dim)
 
-    def clip_gradients(self, max_norm: float = 2.0):
+    def clip_gradients(self, max_norm: float = 2.0) -> None:
         """Clips each multi-resolution level and lateral patch independently."""
         nn.utils.clip_grad_norm_(self.coarse.parameters(), max_norm)
         for lvl in self.levels:
@@ -1186,6 +1274,10 @@ class NeuralAMRNet(nn.Module):
 
     @torch.no_grad()
     def update_conflict_stats(self) -> ConflictStats:
+        if self.conflict_monitor is None:
+            self._last_frontier_sq_err = None
+            self._last_frontier_weights = None
+            return ConflictStats(0.0, 0.0, 0.0, 0.0, 3.0, 0)
         stats = self.conflict_monitor.step(
             self._last_frontier_sq_err,
             sample_weights=self._last_frontier_weights,
@@ -1194,7 +1286,13 @@ class NeuralAMRNet(nn.Module):
         self._last_frontier_weights = None
         return stats
 
-    def _resolve_forward_mode(self, x_flat: torch.Tensor) -> str:
+    def _resolve_forward_mode(self, x_flat: torch.Tensor, exact: bool = False) -> str:
+        if exact:
+            if not x_flat.is_cuda:
+                return "dynamic"
+            max_w = max(self.coarse_width, self.refine_width)
+            max_p = max((lvl.num_patches for lvl in self.levels if isinstance(lvl, RefinementLevel)), default=1)
+            return "masked_dense" if x_flat.size(0) * max_w * max_p <= 262144 else "dynamic"
         if self.forward_mode != "auto":
             return self.forward_mode
         if not x_flat.is_cuda:
@@ -1206,10 +1304,10 @@ class NeuralAMRNet(nn.Module):
         return "static_topk"
 
     def _forward_zero_sync(self, x_flat: torch.Tensor, mode: str) -> torch.Tensor:
-        B = x_flat.size(0)
+        batch_n = x_flat.size(0)
         y_out, h_act = self.coarse(x_flat)
         if mode == "masked_dense":
-            cum_g = torch.ones(B, 1, device=x_flat.device, dtype=x_flat.dtype)
+            cum_g = torch.ones(batch_n, 1, device=x_flat.device, dtype=x_flat.dtype)
             h_curr = h_act
             for lvl in self.levels:
                 assert isinstance(lvl, RefinementLevel)
@@ -1219,8 +1317,8 @@ class NeuralAMRNet(nn.Module):
                 y_out = y_out + cum_g * dy_d
             return y_out
 
-        act_idx = torch.arange(B, device=x_flat.device)
-        cum_g_k = torch.ones(B, 1, device=x_flat.device, dtype=x_flat.dtype)
+        act_idx = torch.arange(batch_n, device=x_flat.device)
+        cum_g_k = torch.ones(batch_n, 1, device=x_flat.device, dtype=x_flat.dtype)
         h_k = h_act
         for lvl in self.levels:
             assert isinstance(lvl, RefinementLevel)
@@ -1230,6 +1328,9 @@ class NeuralAMRNet(nn.Module):
             x_reach = x_flat.index_select(0, act_idx)
             g_d, _, _ = lvl.eval_gate(x_reach, h_k)
             raw_k = int(math.ceil(lvl.zoom_cap * n_reach))
+            # On CPU (no CUDA stream sync concern), auto-expand k_d if actual active count exceeds stationary zoom_cap
+            if not x_flat.is_cuda:
+                raw_k = max(raw_k, int((g_d.squeeze(-1) > 0.0).sum().item()))
             k_d = min(n_reach, max(32, ((raw_k + 31) // 32) * 32))
             if k_d < n_reach:
                 g_top, loc_idx = torch.topk(g_d.squeeze(-1), k=k_d, dim=0, sorted=False)
@@ -1250,6 +1351,8 @@ class NeuralAMRNet(nn.Module):
         if entry is None:
             if len(self._cuda_graph_cache) >= 4:
                 self._cuda_graph_cache.clear()
+            if mode == "static_topk":
+                self._ensure_zoom_caps_cover(x_flat)
             static_x = torch.empty_like(x_flat)
             static_x.copy_(x_flat)
             s = torch.cuda.Stream(device=x_flat.device)
@@ -1270,26 +1373,38 @@ class NeuralAMRNet(nn.Module):
         g.replay()
         return static_y.clone()
 
+    def query_roi(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Evaluates `x` with guaranteed 100% active-pocket fidelity (`exact=True`), preventing
+        stationary `zoom_cap` top-k truncation when querying concentrated shock/contact ROIs.
+        """
+        out = self.forward(x, return_stats=False, exact=True)
+        assert isinstance(out, torch.Tensor)
+        return out
+
     def forward(
-        self, x: torch.Tensor, return_stats: bool = False
+        self,
+        x: torch.Tensor,
+        return_stats: bool = False,
+        exact: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, AMRStats]:
         lead_shape = x.shape[:-1]
         x_flat = x.reshape(-1, self.in_dim)
-        B = x_flat.size(0)
+        batch_n = x_flat.size(0)
 
-        if (len(self.levels) == 0 or B == 0) and not return_stats:
+        if (len(self.levels) == 0 or batch_n == 0) and not return_stats:
             y_out, _ = self.coarse(x_flat)
             return y_out.reshape(*lead_shape, self.out_dim)
 
         if not return_stats:
-            mode = self._resolve_forward_mode(x_flat)
+            mode = self._resolve_forward_mode(x_flat, exact=exact)
             if mode in ("masked_dense", "static_topk"):
                 if (
                     self.cuda_graph_eval
                     and not self.training
                     and not torch.is_grad_enabled()
                     and x_flat.is_cuda
-                    and B >= 16
+                    and batch_n >= 16
                     and not torch.cuda.is_current_stream_capturing()
                 ):
                     return self._eval_with_cuda_graph(x_flat, mode).reshape(*lead_shape, self.out_dim)
@@ -1298,9 +1413,9 @@ class NeuralAMRNet(nn.Module):
         y_out, h_act = self.coarse(x_flat)
 
         active_flops = self.coarse.flops_per_sample()
-        active_idx = torch.arange(B, device=x_flat.device)
-        cum_g_act = torch.ones(B, 1, device=x_flat.device, dtype=x_flat.dtype)
-        sample_depths = torch.zeros(B, device=x_flat.device, dtype=torch.float32) if return_stats else None
+        active_idx = torch.arange(batch_n, device=x_flat.device)
+        cum_g_act = torch.ones(batch_n, 1, device=x_flat.device, dtype=x_flat.dtype)
+        sample_depths = torch.zeros(batch_n, device=x_flat.device, dtype=torch.float32) if return_stats else None
         zoom_rates: list[float] = []
         patch_counts: list[int] = []
 
@@ -1315,13 +1430,13 @@ class NeuralAMRNet(nn.Module):
 
             g_d, _, gate_fl = lvl.eval_gate(x_flat[active_idx], h_act)
             if return_stats:
-                active_flops += (n_reach / float(B)) * gate_fl
+                active_flops += (n_reach / float(batch_n)) * gate_fl
 
             open_mask = g_d.squeeze(-1) > 0.0
             active_idx = active_idx[open_mask]
             n_open = active_idx.numel()
             if return_stats:
-                zoom_rates.append(n_open / float(B))
+                zoom_rates.append(n_open / float(batch_n))
 
             if n_open == 0:
                 continue
@@ -1334,7 +1449,7 @@ class NeuralAMRNet(nn.Module):
             y_out[active_idx] = y_out[active_idx] + cum_g_act * dy_d
 
             if return_stats:
-                active_flops += (n_open / float(B)) * core_fl
+                active_flops += (n_open / float(batch_n)) * core_fl
                 assert sample_depths is not None
                 sample_depths[active_idx] = float(lvl.depth)
 
@@ -1348,7 +1463,7 @@ class NeuralAMRNet(nn.Module):
             max_flops=self.max_possible_flops(),
             num_levels=len(self.levels),
             level_zoom_rates=zoom_rates,
-            avg_depth=float(sample_depths.mean().item()) if B > 0 else 0.0,
+            avg_depth=float(sample_depths.mean().item()) if batch_n > 0 else 0.0,
             level_patch_counts=patch_counts,
         )
 
@@ -1358,15 +1473,15 @@ class NeuralAMRNet(nn.Module):
         self.eval()
         lead_shape = x.shape[:-1]
         x_flat = x.reshape(-1, self.in_dim)
-        B = x_flat.size(0)
+        batch_n = x_flat.size(0)
 
         y_curr, h_curr = self.coarse(x_flat)
         y_levels = [y_curr.reshape(*lead_shape, self.out_dim).clone()]
         raw_gates: list[torch.Tensor] = []
         eff_gates: list[torch.Tensor] = []
-        cum_g = torch.ones(B, 1, device=x_flat.device, dtype=x_flat.dtype)
-        active_mask = torch.ones(B, dtype=torch.bool, device=x_flat.device)
-        depths = torch.zeros(B, dtype=torch.long, device=x_flat.device)
+        cum_g = torch.ones(batch_n, 1, device=x_flat.device, dtype=x_flat.dtype)
+        active_mask = torch.ones(batch_n, dtype=torch.bool, device=x_flat.device)
+        depths = torch.zeros(batch_n, dtype=torch.long, device=x_flat.device)
 
         for lvl in self.levels:
             assert isinstance(lvl, RefinementLevel)

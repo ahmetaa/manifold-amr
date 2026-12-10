@@ -175,6 +175,7 @@ def train_and_eval(
                 min_epochs_before_split=min_epochs_before_split,
                 min_conflict_ratio=min_conflict_ratio,
                 min_error_kurtosis=min_error_kurtosis,
+                total_epochs=epochs,
             )
 
         update_amr_cosine_lr(opt, ep, epochs)

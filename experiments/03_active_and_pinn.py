@@ -790,18 +790,12 @@ def _train_pinn_method(
             assert isinstance(model, NeuralAMRNet)
             feat = _encode_xta_periodic(xb, tb, ab)
             if len(model.levels) == 0:
-                model.conflict_monitor.prepare_batch(eff_w)
-
-            f0, h0 = model.coarse(feat)
-            u0 = _parametric_pinn_ic(xb, ab) + (tb / T_MAX_PINN) * f0
-            ones = torch.ones_like(u0)
-            u0_t, u0_x = torch.autograd.grad(u0, (tb, xb), grad_outputs=ones, create_graph=True)
-            u0_xx = torch.autograd.grad(u0_x, xb, grad_outputs=ones, create_graph=True)[0]
-            res0 = (u0_t + u0 * u0_x - NU_PINN * u0_xx).squeeze(-1)
-            res0_sq = res0 ** 2
-            loss_coarse = (eff_w * res0_sq).sum() / (eff_w.sum() + 1e-8)
-
-            if len(model.levels) == 0:
+                if model.conflict_monitor is not None:
+                    model.conflict_monitor.prepare_batch(eff_w)
+                f0, _ = model.coarse(feat)
+                u0 = _parametric_pinn_ic(xb, ab) + (tb / T_MAX_PINN) * f0
+                res0_sq = _burgers_pde_residual(u0, xb, tb, create_graph=True).squeeze(-1) ** 2
+                loss_coarse = (eff_w * res0_sq).sum() / (eff_w.sum() + 1e-8)
                 loss_coarse.backward()
                 model._last_frontier_sq_err = res0_sq.detach().unsqueeze(-1)
                 model._last_frontier_weights = bw.detach() if bw is not None else None
@@ -810,9 +804,17 @@ def _train_pinn_method(
                 opt.step()
                 continue
 
+            # 1. Self-supervised coarse PDE residual indicator (evaluated without coarse param graph)
+            with _freeze_params(model.coarse):
+                xb0 = xb.detach().clone().requires_grad_(True)
+                tb0 = tb.detach().clone().requires_grad_(True)
+                f0_d, _ = model.coarse(_encode_xta_periodic(xb0, tb0, ab))
+                u0_d = _parametric_pinn_ic(xb0, ab) + (tb0 / T_MAX_PINN) * f0_d
+                res0_sq_det = (_burgers_pde_residual(u0_d, xb0, tb0, create_graph=False).squeeze(-1).detach()) ** 2
+
+            f0, h0 = model.coarse(feat)
             lvl0 = model.levels[0]
             assert isinstance(lvl0, RefinementLevel) and lvl0.gate is not None
-            res0_sq_det = res0_sq.detach()
             batch_p_mse = (
                 float(((bw * res0_sq_det).sum() / (bw.sum() + 1e-8)).item())
                 if bw is not None
@@ -820,88 +822,75 @@ def _train_pinn_method(
             )
             prev_ema = lvl0.ema_parent_mse
             lvl0.ema_parent_mse = batch_p_mse if prev_ema is None else (0.85 * prev_ema + 0.15 * batch_p_mse)
-            ref_p_mse = lvl0.ema_parent_mse
-            assert ref_p_mse is not None
+            assert lvl0.ema_parent_mse is not None
 
             _, z1_gate = lvl0.gate(feat.detach(), h0.detach())
-            err_tgt = (res0_sq_det > (model.tau_refine * ref_p_mse)).to(z1_gate.dtype)
+            err_tgt = (res0_sq_det > (model.tau_refine * lvl0.ema_parent_mse)).to(z1_gate.dtype)
             pos_w = torch.tensor(2.0, device=z1_gate.device, dtype=z1_gate.dtype)
-            if bw is not None:
-                bce_v = F.binary_cross_entropy_with_logits(z1_gate.squeeze(-1), err_tgt, pos_weight=pos_w, reduction="none")
-                gate_bce = (bw * bce_v).sum() / (bw.sum() + 1e-8)
-            else:
-                gate_bce = F.binary_cross_entropy_with_logits(z1_gate.squeeze(-1), err_tgt, pos_weight=pos_w)
+            bce_v = F.binary_cross_entropy_with_logits(z1_gate.squeeze(-1), err_tgt, pos_weight=pos_w, reduction="none")
+            gate_loss = ((bw * bce_v).sum() / (bw.sum() + 1e-8)) if bw is not None else bce_v.mean()
 
-            (loss_coarse + 0.25 * gate_bce).backward()
+            # 2. Spectral-feature-decoupled 2-way Rankine-Hugoniot conservation residual:
+            #    Blocks omega^2 high-frequency feature backprop into CoarseTrunk while preserving exact spatial
+            #    derivatives and coupling `u_tot = u_0 + sum G_d * du_d` across the C^2 shock interface.
+            gates_to_freeze = [lv.gate for lv in model.levels if isinstance(lv, RefinementLevel) and lv.gate is not None]
+            with _freeze_params(model.coarse):
+                _, h0_sp = model.coarse(feat)
 
-            active_m = z1_gate.detach().squeeze(-1) > -0.5
-            if active_m.any():
-                x_sub = xb.detach()[active_m].clone().requires_grad_(True)
-                t_sub = tb.detach()[active_m].clone().requires_grad_(True)
-                a_sub = ab[active_m]
-                u0_val = u0.detach()[active_m]
-                u0_t_val = u0_t.detach()[active_m]
-                u0_x_val = u0_x.detach()[active_m]
-                u0_xx_val = u0_xx.detach()[active_m]
-                w_tr = torch.sigmoid(z1_gate.detach().squeeze(-1)[active_m]) * causal_w[active_m]
+            with _freeze_params(*gates_to_freeze):
+                f_curr = f0
+                h_sp = h0_sp
+                cum_g = torch.ones_like(f0)
+                damp_loss = torch.zeros((), device=xb.device)
+                if model.conflict_monitor is not None:
+                    model.conflict_monitor.prepare_batch(eff_w)
+                for idx_l, lv in enumerate(model.levels):
+                    assert isinstance(lv, RefinementLevel) and lv.gate is not None
+                    g_d, _ = lv.gate(feat, h_sp)
+                    cum_g = cum_g * g_d
+                    if idx_l < len(model.levels) - 1:
+                        with _freeze_params(lv.core):
+                            _, h_next_sp = lv.core(feat, h_sp)
+                        dy_d, _ = lv.core(feat, h_sp)
+                        h_sp = h_next_sp
+                    else:
+                        dy_d, h_sp = lv.core(feat, h_sp)
+                    f_curr = f_curr + cum_g * dy_d
+                    damp_loss = damp_loss + 0.01 * (((1.0 - g_d.detach()) ** 2) * (dy_d ** 2)).mean()
 
-                frozen_mods: list[nn.Module] = [model.coarse, lvl0.gate]
-                if len(model.levels) >= 2:
-                    lvl1 = model.levels[1]
-                    assert isinstance(lvl1, RefinementLevel) and lvl1.gate is not None
-                    frozen_mods.append(lvl1.gate)
+                u_tot = _parametric_pinn_ic(xb, ab) + (tb / T_MAX_PINN) * f_curr
+                res_tot_sq = _burgers_pde_residual(u_tot, xb, tb, create_graph=True).squeeze(-1) ** 2
+                pde_loss = (eff_w * res_tot_sq).sum() / (eff_w.sum() + 1e-8)
 
-                with _freeze_params(*frozen_mods):
-                    feat_sub = _encode_xta_periodic(x_sub, t_sub, a_sub)
-                    _, h0_sub = model.coarse(feat_sub)
-                    g1_sub, _ = lvl0.gate(feat_sub, h0_sub)
-                    if len(model.levels) == 1:
-                        model.conflict_monitor.prepare_batch(w_tr)
-                    dy1_sub, h1_sub = lvl0.core(feat_sub, h0_sub)
-                    delta_f = g1_sub * dy1_sub
-                    if len(model.levels) >= 2:
-                        lvl1 = model.levels[1]
-                        assert isinstance(lvl1, RefinementLevel) and lvl1.gate is not None
-                        g2_sub, _ = lvl1.gate(feat_sub, h1_sub)
-                        model.conflict_monitor.prepare_batch(w_tr)
-                        dy2_sub, _ = lvl1.core(feat_sub, h1_sub)
-                        delta_f = delta_f + (g1_sub * g2_sub) * dy2_sub
-
-                    du_sub = (t_sub / T_MAX_PINN) * delta_f
-                    ones_s = torch.ones_like(du_sub)
-                    du_t, du_x = torch.autograd.grad(du_sub, (t_sub, x_sub), grad_outputs=ones_s, create_graph=True)
-                    du_xx = torch.autograd.grad(du_x, x_sub, grad_outputs=ones_s, create_graph=True)[0]
-
-                    u_tot = u0_val + du_sub
-                    ut_tot = u0_t_val + du_t
-                    ux_tot = u0_x_val + du_x
-                    uxx_tot = u0_xx_val + du_xx
-                    res_tot = (ut_tot + u_tot * ux_tot - NU_PINN * uxx_tot).squeeze(-1)
-                    res_tot_sq = res_tot ** 2
-                    damp = (0.02 * ((1.0 - g1_sub.detach()) ** 2) * (dy1_sub ** 2)).squeeze(-1)
-                    core_pde_loss = (w_tr * (res_tot_sq + damp)).sum() / (w_tr.sum() + 1e-6)
-
-                core_pde_loss.backward()
-
-                if len(model.levels) >= 2:
-                    lvl1 = model.levels[1]
-                    assert isinstance(lvl1, RefinementLevel) and lvl1.gate is not None
-                    r1_det = res_tot_sq.detach()
-                    m1 = float(r1_det.mean().item())
+            if len(model.levels) >= 2:
+                lvl1 = model.levels[1]
+                assert isinstance(lvl1, RefinementLevel) and lvl1.gate is not None
+                with torch.no_grad():
+                    g1_d, _ = lvl0.gate(feat.detach(), h0.detach())
+                open1 = g1_d.squeeze(-1) > 0.0
+                if open1.any():
+                    with _freeze_params(model.coarse, lvl0.gate, lvl0.core):
+                        xb1 = xb.detach()[open1].clone().requires_grad_(True)
+                        tb1 = tb.detach()[open1].clone().requires_grad_(True)
+                        ab1 = ab[open1]
+                        ft1 = _encode_xta_periodic(xb1, tb1, ab1)
+                        f0_1, h0_1 = model.coarse(ft1)
+                        g1_1, _ = lvl0.gate(ft1, h0_1)
+                        dy1_1, h1_1 = lvl0.core(ft1, h0_1)
+                        u1 = _parametric_pinn_ic(xb1, ab1) + (tb1 / T_MAX_PINN) * (f0_1 + g1_1 * dy1_1)
+                        r1_sq = (_burgers_pde_residual(u1, xb1, tb1, create_graph=False).squeeze(-1).detach()) ** 2
+                    m1 = float(r1_sq.mean().item())
                     p_ema2 = lvl1.ema_parent_mse
                     lvl1.ema_parent_mse = m1 if p_ema2 is None else (0.85 * p_ema2 + 0.15 * m1)
                     assert lvl1.ema_parent_mse is not None
-                    _, z2_g = lvl1.gate(feat_sub.detach(), h1_sub.detach())
-                    t2 = (r1_det > (model.tau_refine * lvl1.ema_parent_mse)).to(z2_g.dtype)
-                    bce2 = F.binary_cross_entropy_with_logits(
-                        z2_g.squeeze(-1), t2, pos_weight=torch.tensor(2.0, device=z2_g.device, dtype=z2_g.dtype)
-                    )
-                    (0.25 * bce2).backward()
+                    _, z2_g = lvl1.gate(ft1.detach(), h1_1.detach())
+                    t2 = (r1_sq > (model.tau_refine * lvl1.ema_parent_mse)).to(z2_g.dtype)
+                    gate_loss = gate_loss + F.binary_cross_entropy_with_logits(z2_g.squeeze(-1), t2, pos_weight=pos_w)
 
-                model._last_frontier_sq_err = res_tot_sq.detach().unsqueeze(-1)
-                model._last_frontier_weights = None
-                model.update_conflict_stats()
-
+            (pde_loss + damp_loss + 0.25 * gate_loss).backward()
+            model._last_frontier_sq_err = res_tot_sq.detach().unsqueeze(-1)
+            model._last_frontier_weights = bw.detach() if bw is not None else None
+            model.update_conflict_stats()
             model.clip_gradients(2.0)
             opt.step()
 

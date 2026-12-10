@@ -53,41 +53,9 @@ from manifold_amr import (  # noqa: E402
     count_parameters,
     update_amr_cosine_lr,
 )
-
-
-# =====================================================================
-# Exact Multiple Importance Sampling (Veach-Guibas Balance Heuristic)
-# =====================================================================
-def compute_mis_balance_weights(
-    unif_in_omega: torch.Tensor,
-    act_in_omega: torch.Tensor,
-    p_base: float,
-    n_open_act: int,
-) -> torch.Tensor:
-    """
-    Computes exact unbiased Multiple Importance Sampling (MIS) Radon-Nikodym weights `w*(x) = p(x) / q_mix(x)`
-    across BOTH the `N_unif` Phase-1 uniform samples and `N_act` Phase-2 actively queried samples:
-        q_mix(x) / p(x) = (N_unif / N_tot)
-                        + (N_open_act / N_tot) * I[x in Omega_1] / p_base
-                        + (N_short_act / N_tot) * I[x notin Omega_1] / (1 - p_base)
-    Eliminates the `1 / alpha` pocket over-weighting bias so CoarseTrunk remains unbiased on smooth/free-flight bulk.
-    """
-    n_unif = unif_in_omega.numel()
-    n_act = act_in_omega.numel()
-    n_tot = float(n_unif + n_act)
-    n_short = max(0, n_act - n_open_act)
-
-    p_clamped = min(max(p_base, 1e-3), 1.0 - 1e-3)
-    in_om = torch.cat([unif_in_omega.bool(), act_in_omega.bool()], dim=0)
-
-    q_over_p = torch.full((int(n_tot),), n_unif / n_tot, dtype=torch.float32, device=in_om.device)
-    if n_open_act > 0:
-        q_over_p = q_over_p + (n_open_act / n_tot) * in_om.float() / p_clamped
-    if n_short > 0:
-        q_over_p = q_over_p + (n_short / n_tot) * (~in_om).float() / (1.0 - p_clamped)
-
-    w = 1.0 / q_over_p.clamp_min(1e-6)
-    return w / w.mean().clamp_min(1e-8)
+from manifold_amr import (  # noqa: E402
+    compute_mis_weights as compute_mis_balance_weights,
+)
 
 
 # =====================================================================

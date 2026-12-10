@@ -63,13 +63,15 @@ import torch.nn.functional as F
 
 from manifold_amr import (
     MultiScaleFourierMLP,
+    NeuralAMRHead,
     NeuralAMRNet,
     RefinementCore,
     ResNetMLP,
+    calibrated_tau_eff,
+    compute_mis_weights,
     count_parameters,
     update_amr_cosine_lr,
 )
-from manifold_amr.conflict import calibrated_tau_eff
 from manifold_amr.gates import LocalizedZoomGate
 
 torch.set_flush_denormal(True)
@@ -83,34 +85,6 @@ def _load_exp05_module() -> Any:
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
-
-
-# =====================================================================
-# Shared Timing, MIS Weighting, and Training Utilities
-# =====================================================================
-def compute_mis_weights(
-    unif_in_omega: torch.Tensor,
-    act_in_omega: torch.Tensor,
-    p_base: float,
-    n_open_act: int,
-) -> torch.Tensor:
-    """Exact Veach-Guibas MIS balance-heuristic weights normalized to mean 1."""
-    n_u = int(unif_in_omega.numel())
-    n_a = int(act_in_omega.numel())
-    n_tot = n_u + n_a
-    if n_a == 0 or n_open_act <= 0 or p_base <= 1e-6 or p_base >= 0.999:
-        return torch.ones(n_tot, dtype=torch.float32, device=unif_in_omega.device)
-
-    alpha_eff = (n_u + max(0, n_a - n_open_act)) / float(n_tot)
-    beta_eff = n_open_act / float(n_tot)
-    in_om = torch.cat([unif_in_omega.bool(), act_in_omega.bool()], dim=0)
-    q_over_p = torch.where(
-        in_om,
-        torch.full_like(in_om, alpha_eff + beta_eff / p_base, dtype=torch.float32),
-        torch.full_like(in_om, alpha_eff, dtype=torch.float32),
-    )
-    w = 1.0 / q_over_p.clamp_min(1e-6)
-    return w / w.mean().clamp_min(1e-8)
 
 
 def time_forward_ms(fn: Any, x: torch.Tensor, warmup: int = 8, iters: int = 30) -> float:
@@ -1668,7 +1642,10 @@ def run_suite_7c_pdebench_shock_operators(
                 pr_phys = pr * y_std + y_mean
                 sq = (((pr_phys - Y_te) / y_std) ** 2).mean(dim=-1)
             lat_20k = time_forward_ms(m, Xn_te[: min(20480, Xn_te.size(0))].contiguous())
-            lat_roi256 = time_forward_ms(m, Xn_te[: min(256, Xn_te.size(0))].contiguous())
+            shock_pts = Xn_te[shock_te]
+            roi_q = (shock_pts if shock_pts.size(0) >= 256 else Xn_te)[: min(256, Xn_te.size(0))].contiguous()
+            roi_fn = m.query_roi if isinstance(m, NeuralAMRNet) else m
+            lat_roi256 = time_forward_ms(roi_fn, roi_q)
             return {
                 "params": float(count_parameters(m)),
                 "flops": float(fl),
@@ -1901,11 +1878,9 @@ class _TransolverBlock(nn.Module):
 class TransolverAirfRANS(nn.Module):
     """
     Transolver: A Fast Transformer Solver for PDEs on General Geometries (Wu et al., ICML 2024).
-    Optionally attaches a localized `NeuralAMR` boundary-layer multi-scale refinement head
+    Optionally attaches a localized `NeuralAMRHead` boundary-layer multi-scale refinement head
     (`use_amr_head=True`) that fires strictly on high-residual near-wall & suction-cliff vertices!
     """
-
-    ema_err: torch.Tensor
 
     def __init__(
         self,
@@ -1930,13 +1905,13 @@ class TransolverAirfRANS(nn.Module):
         self.blocks = nn.ModuleList([_TransolverBlock(width, heads=heads, slice_num=slice_num) for _ in range(num_layers)])
         self.ln_out = nn.LayerNorm(width)
         self.head = nn.Linear(width, out_dim)
-
-        if use_amr_head:
-            self.amr_gate = LocalizedZoomGate(in_dim=in_dim, feat_dim=width, hidden_dim=32)
-            self.amr_core = RefinementCore(
-                in_dim=in_dim, prev_width=width, out_dim=out_dim, width=64, num_blocks=2, freq_scale=2.4
+        self.amr_head = (
+            NeuralAMRHead(
+                in_dim=in_dim, feat_dim=width, out_dim=out_dim, width=64, num_blocks=2, gate_hidden=32, freq_scale=2.4
             )
-            self.register_buffer("ema_err", torch.tensor(1.0))
+            if use_amr_head
+            else None
+        )
 
     def forward_backbone(self, x: torch.Tensor, mask: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         h = self.lift(x)
@@ -1947,33 +1922,19 @@ class TransolverAirfRANS(nn.Module):
 
     def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
         y0, h_norm = self.forward_backbone(x, mask=mask)
-        if not self.use_amr_head:
+        if self.amr_head is None:
             return y0
-        B, N, C = x.shape
-        xf = x.reshape(B * N, C)
-        hf = h_norm.reshape(B * N, self.width)
-        g1, _ = self.amr_gate(xf, hf.detach())
-        if not self.training:
-            valid = mask.reshape(-1) if mask is not None else torch.ones(B * N, dtype=torch.bool, device=x.device)
-            active = (g1.squeeze(-1) > 0.0) & valid
-            if not bool(active.any()):
-                return y0
-            corr = torch.zeros((B * N, self.out_dim), dtype=y0.dtype, device=y0.device)
-            corr[active] = g1[active].to(y0.dtype) * self.amr_core(xf[active], hf[active])[0].to(y0.dtype)
-            return y0 + corr.view(B, N, self.out_dim)
-        corr_all = (g1 * self.amr_core(xf, hf.detach())[0]).view(B, N, self.out_dim)
-        return y0 + corr_all
+        return y0 + self.amr_head(x, h_norm, mask=mask)
 
     def flops_per_vertex(self, n_avg: int = 4900, zoom_rate: float = 0.0) -> float:
         w, h, m = self.width, self.heads, self.slice_num
         d = w // h
         fl = 2 * self.in_dim * w + 2 * w * w + 2 * w * self.out_dim
-        # Per block: in_x + in_fx + slice_proj + pool/deslice + amortized M^2 attn + to_out + FFN(2w)
         blk = 2 * w * w + 2 * w * w + h * (2 * d * m) + 4 * w * m + 2 * w * w + 2 * (2 * w * (2 * w))
         blk += int((6 * m * w * d + 4 * h * m * m * d) / max(1, n_avg))
         fl += self.num_layers * blk
-        if self.use_amr_head:
-            fl += int(self.amr_gate.flops_per_sample() + zoom_rate * self.amr_core.flops_per_sample())
+        if self.amr_head is not None:
+            fl += int(self.amr_head.flops_per_sample(zoom_rate=zoom_rate))
         return float(fl)
 
 
@@ -2016,8 +1977,6 @@ def _train_mesh_operator(
     dev = Xp_tr_n.device
     n_m = Xp_tr_n.size(0)
     use_amp = dev.type == "cuda"
-    tau_eff = calibrated_tau_eff(1.65, 4)
-    pos_w = torch.tensor(2.0, device=dev)
 
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4, fused=use_amp)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs), eta_min=lr * 0.05)
@@ -2035,32 +1994,16 @@ def _train_mesh_operator(
             opt.zero_grad()
 
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-                if isinstance(model, TransolverAirfRANS) and model.use_amr_head:
-                    y0, h_norm = model.forward_backbone(xb, mask=mb)
+                amr_hd = getattr(model, "amr_head", None)
+                if isinstance(amr_hd, NeuralAMRHead):
+                    y0, h_norm = model.forward_backbone(xb, mask=mb)  # type: ignore[operator]
                     sq0 = ((y0 - yb) ** 2).mean(dim=-1)
-                    wb_f = wb.reshape(-1)
+                    base_loss = (sq0 * wb).sum() / wb.sum().clamp_min(1e-6)
                     if ep < max(1, int(0.55 * epochs)):
-                        loss = (sq0.reshape(-1) * wb_f).sum() / wb_f.sum().clamp_min(1e-6)
+                        loss = base_loss
                     else:
-                        res_n = (yb - y0.detach()).reshape(-1, 4)
-                        xf = xb.reshape(-1, xb.size(-1))
-                        hf = h_norm.detach().reshape(-1, h_norm.size(-1))
-                        err0 = sq0.detach().reshape(-1)
-                        sup_mask = wb_f > 0
-                        if bool(sup_mask.any()):
-                            mean_e = float((err0[sup_mask] * wb_f[sup_mask]).sum().item() / wb_f[sup_mask].sum().item())
-                            ema_c = float(model.ema_err.item())
-                            model.ema_err.fill_(0.95 * ema_c + 0.05 * mean_e)
-                        g1, logits = model.amr_gate(xf, hf)
-                        t_gate = (err0 > tau_eff * float(model.ema_err.item())).float().unsqueeze(-1)
-                        bce = F.binary_cross_entropy_with_logits(logits.float(), t_gate, pos_weight=pos_w, reduction="none").squeeze(-1)
-                        collar = ((logits.detach().squeeze(-1) > -1.2) | (t_gate.squeeze(-1) > 0.5)).float()
-                        c_pred, _ = model.amr_core(xf, hf)
-                        c_mse = ((c_pred - res_n) ** 2).mean(dim=-1) * collar
-                        tot_pred = y0.detach() + (g1 * c_pred).view_as(y0)
-                        tot_sq = ((tot_pred - yb) ** 2).mean(dim=-1).reshape(-1)
-                        row = 0.5 * sq0.reshape(-1) + tot_sq + 0.35 * c_mse + 0.08 * bce
-                        loss = (row * wb_f).sum() / wb_f.sum().clamp_min(1e-6)
+                        head_loss, _ = amr_hd.compute_loss(xb, h_norm, y0, yb, sample_weights=wb)
+                        loss = base_loss + head_loss
                 else:
                     pred = model(xb, mask=mb)
                     sq = ((pred - yb) ** 2).mean(dim=-1)
@@ -2087,16 +2030,17 @@ def _eval_airfrans_mesh_model(
     preds_flat = []
     zoom_num = 0.0
     zoom_den = 0.0
+    amr_hd = getattr(model, "amr_head", None)
     for s in range(0, Xp_te_n.size(0), 16):
         xb = Xp_te_n[s : s + 16]
         mb = Mp_te[s : s + 16]
         pr = model(xb, mask=mb)
         preds_flat.append(pr[mb])
-        if isinstance(model, TransolverAirfRANS) and model.use_amr_head:
-            _, hn = model.forward_backbone(xb, mask=mb)
-            g1, _ = model.amr_gate(xb[mb], hn[mb])
-            zoom_num += float((g1.squeeze(-1) > 0.0).float().sum().item())
-            zoom_den += float(mb.sum().item())
+        if isinstance(amr_hd, NeuralAMRHead):
+            _, hn = model.forward_backbone(xb, mask=mb)  # type: ignore[operator]
+            n_v = float(mb.float().sum().item())
+            zoom_num += amr_hd.zoom_rate(xb, hn, mask=mb) * n_v
+            zoom_den += n_v
 
     pred_n = torch.cat(preds_flat, dim=0)
     pred_phys = pred_n * y_std + y_mean
@@ -2105,13 +2049,12 @@ def _eval_airfrans_mesh_model(
     p_wall_true = Y_te_flat[W_te, 2]
     p_rel_l2 = float((torch.linalg.norm(p_wall_pred - p_wall_true) / torch.linalg.norm(p_wall_true).clamp_min(1e-8)).item())
 
-    # Time single full ~4,900-vertex airfoil inference latency on device
     one_mesh = Xp_te_n[0:1].contiguous()
     one_mask = Mp_te[0:1].contiguous()
     lat_1mesh = time_forward_ms(lambda z: model(z, mask=one_mask), one_mesh)
 
     zr = zoom_num / max(1.0, zoom_den)
-    if isinstance(model, TransolverAirfRANS):
+    if isinstance(model, (TransolverAirfRANS, Transolver3AirfRANS)):
         fl = model.flops_per_vertex(zoom_rate=zr)
     else:
         fl = float(model.flops_per_vertex())  # type: ignore[operator]
@@ -2650,8 +2593,6 @@ class Transolver3AirfRANS(nn.Module):
         optional localized `NeuralAMR` boundary-layer refinement head (`use_amr_head=True`).
     """
 
-    ema_err: torch.Tensor
-
     def __init__(
         self,
         in_dim: int = 16,
@@ -2675,13 +2616,13 @@ class Transolver3AirfRANS(nn.Module):
         self.blocks = nn.ModuleList([_Transolver3Block(width, heads=heads, slice_num=slice_num) for _ in range(num_layers)])
         self.ln_out = nn.LayerNorm(width)
         self.head = nn.Linear(width, out_dim)
-
-        if use_amr_head:
-            self.amr_gate = LocalizedZoomGate(in_dim=in_dim, feat_dim=width, hidden_dim=32)
-            self.amr_core = RefinementCore(
-                in_dim=in_dim, prev_width=width, out_dim=out_dim, width=64, num_blocks=2, freq_scale=2.4
+        self.amr_head = (
+            NeuralAMRHead(
+                in_dim=in_dim, feat_dim=width, out_dim=out_dim, width=64, num_blocks=2, gate_hidden=32, freq_scale=2.4
             )
-            self.register_buffer("ema_err", torch.tensor(1.0))
+            if use_amr_head
+            else None
+        )
 
     def forward_backbone(
         self,
@@ -2704,22 +2645,9 @@ class Transolver3AirfRANS(nn.Module):
         tile_size: int | None = None,
     ) -> torch.Tensor:
         y0, h_norm = self.forward_backbone(x, mask=mask, node_mass=node_mass, tile_size=tile_size)
-        if not self.use_amr_head:
+        if self.amr_head is None:
             return y0
-        B, N, C = x.shape
-        xf = x.reshape(B * N, C)
-        hf = h_norm.reshape(B * N, self.width)
-        g1, _ = self.amr_gate(xf, hf.detach())
-        if not self.training:
-            valid = mask.reshape(-1) if mask is not None else torch.ones(B * N, dtype=torch.bool, device=x.device)
-            active = (g1.squeeze(-1) > 0.0) & valid
-            if not bool(active.any()):
-                return y0
-            corr = torch.zeros((B * N, self.out_dim), dtype=y0.dtype, device=y0.device)
-            corr[active] = g1[active].to(y0.dtype) * self.amr_core(xf[active], hf[active])[0].to(y0.dtype)
-            return y0 + corr.view(B, N, self.out_dim)
-        corr_all = (g1 * self.amr_core(xf, hf.detach())[0]).view(B, N, self.out_dim)
-        return y0 + corr_all
+        return y0 + self.amr_head(x, h_norm, mask=mask)
 
     @torch.no_grad()
     def build_physical_state_cache(
@@ -2755,30 +2683,19 @@ class Transolver3AirfRANS(nn.Module):
             h = h + blk.ffn(blk.ln2(h))
         h_norm = self.ln_out(h)
         y0 = self.head(h_norm)
-        if not self.use_amr_head:
+        if self.amr_head is None:
             return y0
-        B, N, C = x_query.shape
-        xf = x_query.reshape(B * N, C)
-        hf = h_norm.reshape(B * N, self.width)
-        g1, _ = self.amr_gate(xf, hf)
-        active = g1.squeeze(-1) > 0.0
-        if not bool(active.any()):
-            return y0
-        corr = torch.zeros((B * N, self.out_dim), dtype=y0.dtype, device=y0.device)
-        corr[active] = g1[active].to(y0.dtype) * self.amr_core(xf[active], hf[active])[0].to(y0.dtype)
-        return y0 + corr.view(B, N, self.out_dim)
+        return y0 + self.amr_head(x_query, h_norm)
 
     def flops_per_vertex(self, n_avg: int = 4900, zoom_rate: float = 0.0) -> float:
         w, h, g = self.width, self.heads, self.slice_num
         d = w // h
         fl = 2 * self.in_dim * w + 2 * w * w + 2 * w * self.out_dim
-        # O(N) terms in Transolver-3: fused slice logits (2*w*h*g) + raw_agg (2*w*h*g) + deslice (2*w*h*g) + FFN (8*w^2)
         blk_n = 6 * w * (h * g) + 2 * (2 * w * (2 * w))
-        # O(G) slice-domain projections & attention amortized across n_avg mesh cells
         blk_g = h * g * (2 * w * d + 6 * d * d + 4 * g * d + 2 * d * w) + 2 * h * g * d * w
         fl += self.num_layers * (blk_n + int(blk_g / max(1, n_avg)))
-        if self.use_amr_head:
-            fl += int(self.amr_gate.flops_per_sample() + zoom_rate * self.amr_core.flops_per_sample())
+        if self.amr_head is not None:
+            fl += int(self.amr_head.flops_per_sample(zoom_rate=zoom_rate))
         return float(fl)
 
 
@@ -3039,50 +2956,7 @@ def _train_transolver3_full_amr_head(
     lr: float = 2.2e-3,
     seed: int = 0,
 ) -> None:
-    dev = Xp_tr_n.device
-    n_m = Xp_tr_n.size(0)
-    use_amp = dev.type == "cuda"
-    tau_eff = calibrated_tau_eff(1.65, 4)
-    pos_w = torch.tensor(2.0, device=dev)
-
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4, fused=use_amp)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs), eta_min=lr * 0.05)
-    model.train()
-    for ep in range(epochs):
-        g = torch.Generator(device="cpu").manual_seed(8900 + seed * 61 + ep)
-        perm = torch.randperm(n_m, generator=g).to(dev)
-        for s in range(0, n_m, batch_meshes):
-            idx = perm[s : s + batch_meshes]
-            xb, yb, mb = Xp_tr_n[idx], Yp_tr_n[idx], Mp_tr[idx]
-            wb_f = mb.float().reshape(-1)
-            opt.zero_grad()
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-                y0, h_norm = model.forward_backbone(xb, mask=mb)
-                sq0 = ((y0 - yb) ** 2).mean(dim=-1)
-                if ep < max(1, int(0.55 * epochs)):
-                    loss = (sq0.reshape(-1) * wb_f).sum() / wb_f.sum().clamp_min(1e-6)
-                else:
-                    res_n = (yb - y0.detach()).reshape(-1, 4)
-                    xf = xb.reshape(-1, xb.size(-1))
-                    hf = h_norm.detach().reshape(-1, h_norm.size(-1))
-                    err0 = sq0.detach().reshape(-1)
-                    sup = wb_f > 0
-                    if bool(sup.any()):
-                        mean_e = float((err0[sup] * wb_f[sup]).sum().item() / wb_f[sup].sum().item())
-                        model.ema_err.fill_(0.95 * float(model.ema_err.item()) + 0.05 * mean_e)
-                    g1, logits = model.amr_gate(xf, hf)
-                    t_gate = (err0 > tau_eff * float(model.ema_err.item())).float().unsqueeze(-1)
-                    bce = F.binary_cross_entropy_with_logits(logits.float(), t_gate, pos_weight=pos_w, reduction="none").squeeze(-1)
-                    collar = ((logits.detach().squeeze(-1) > -1.2) | (t_gate.squeeze(-1) > 0.5)).float()
-                    c_pred, _ = model.amr_core(xf, hf)
-                    c_mse = ((c_pred - res_n) ** 2).mean(dim=-1) * collar
-                    tot_sq = (((y0.detach() + (g1 * c_pred).view_as(y0)) - yb) ** 2).mean(dim=-1).reshape(-1)
-                    row = 0.5 * sq0.reshape(-1) + tot_sq + 0.35 * c_mse + 0.08 * bce
-                    loss = (row * wb_f).sum() / wb_f.sum().clamp_min(1e-6)
-            loss.backward()
-            nn.utils.clip_grad_norm_(model.parameters(), 2.0)
-            opt.step()
-        sched.step()
+    _train_mesh_operator(model, Xp_tr_n, Yp_tr_n, Mp_tr, None, epochs=epochs, batch_meshes=batch_meshes, lr=lr, seed=seed)
 
 
 @torch.no_grad()
@@ -3105,11 +2979,11 @@ def _eval_transolver3_model(
         mb = Mp_te[s : s + 16]
         pr = model(xb, mask=mb, tile_size=1024)
         preds_flat.append(pr[mb])
-        if model.use_amr_head:
+        if model.amr_head is not None:
             _, hn = model.forward_backbone(xb, mask=mb)
-            g1, _ = model.amr_gate(xb[mb], hn[mb])
-            zoom_num += float((g1.squeeze(-1) > 0.0).float().sum().item())
-            zoom_den += float(mb.sum().item())
+            n_v = float(mb.float().sum().item())
+            zoom_num += model.amr_head.zoom_rate(xb, hn, mask=mb) * n_v
+            zoom_den += n_v
 
     pred_phys = torch.cat(preds_flat, dim=0) * y_std + y_mean
     sq_err = (((pred_phys - Y_te_flat) / y_std) ** 2).mean(dim=-1)

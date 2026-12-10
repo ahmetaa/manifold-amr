@@ -48,6 +48,7 @@ from manifold_amr import (
     MultiScaleFourierMLP,
     NeuralAMRNet,
     ResNetMLP,
+    compute_mis_weights,
     count_parameters,
     update_amr_cosine_lr,
 )
@@ -64,38 +65,6 @@ PDEBENCH_VISC_URL = (
 )
 AIRFRANS_TRAIN0_URL = "https://huggingface.co/datasets/snousias/hodge-moe-pde-airfrans/resolve/main/train_0.tar"
 AIRFRANS_TEST_URL = "https://huggingface.co/datasets/snousias/hodge-moe-pde-airfrans/resolve/main/test.tar"
-
-
-# =====================================================================
-# Shared Exact Veach-Guibas MIS Balance-Heuristic Weights
-# =====================================================================
-def compute_mis_weights(
-    unif_in_omega: torch.Tensor,
-    act_in_omega: torch.Tensor,
-    p_base: float,
-    n_open_act: int,
-) -> torch.Tensor:
-    """
-    Exact Veach-Guibas MIS balance-heuristic weights for two-phase mixture
-    `q_mix(x) = alpha * p_unif(x) + (1 - alpha) * p_unif(x | x in Omega_1)`:
-      w(x) = 1 / [alpha + (1 - alpha) * I(x in Omega_1) / p_base], normalized to mean 1.
-    """
-    n_u = int(unif_in_omega.numel())
-    n_a = int(act_in_omega.numel())
-    n_tot = n_u + n_a
-    if n_a == 0 or n_open_act <= 0 or p_base <= 1e-6 or p_base >= 0.999:
-        return torch.ones(n_tot, dtype=torch.float32, device=unif_in_omega.device)
-
-    alpha_eff = (n_u + max(0, n_a - n_open_act)) / float(n_tot)
-    beta_eff = n_open_act / float(n_tot)
-    in_om = torch.cat([unif_in_omega.bool(), act_in_omega.bool()], dim=0)
-    q_over_p = torch.where(
-        in_om,
-        torch.full_like(in_om, alpha_eff + beta_eff / p_base, dtype=torch.float32),
-        torch.full_like(in_om, alpha_eff, dtype=torch.float32),
-    )
-    w = 1.0 / q_over_p.clamp_min(1e-6)
-    return w / w.mean().clamp_min(1e-8)
 
 
 # =====================================================================
