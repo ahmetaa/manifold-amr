@@ -85,7 +85,15 @@
                 {\normalsize\bf}%
 }
 
-% Title block with classic NeurIPS top/bottom rules
+% Title block with classic NeurIPS top/bottom rules and anon-safe code link
+\newcommand{\coderepo}{%
+  \if@mlconfanon
+    \texttt{[anonymized supplementary repository]}%
+  \else
+    \url{https://github.com/ahmetaa/manifold-amr}%
+  \fi
+}
+
 \newcommand{\@noticestring}{%
   \if@mlconfanon
     Submitted to Main-Track Machine Learning Conference (Anonymous Double-Blind Review).%
@@ -98,11 +106,16 @@
   \fi
 }
 
+\fancypagestyle{mlconffirst}{%
+  \fancyhf{}%
+  \renewcommand{\headrulewidth}{0pt}%
+  \fancyfoot[C]{\footnotesize \@noticestring \\[3pt] \normalsize\thepage}%
+}
+
 \renewcommand{\maketitle}{%
   \par
+  \thispagestyle{mlconffirst}%
   \begingroup
-    \thispagestyle{fancy}
-    \fancyfoot[C]{\footnotesize \@noticestring \\ \vspace{4pt}\normalsize\thepage}
     \vbox{%
       \hsize\textwidth
       \linewidth\hsize
