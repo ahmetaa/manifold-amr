@@ -2,7 +2,8 @@
 
 **Manifold-Localized, $C^2$-Smooth Recursive Refinement & Unbiased Active Collocation for Multi-Scale Neural Networks.**
 
-📄 **Read the complete mathematical formulation, ablations, synthetic falsification, and physical PDE/contact benchmarks:** [**`IDEA.md`**](IDEA.md)
+📄 **Read the complete mathematical formulation, ablations, synthetic falsification, and physical PDE/contact benchmarks:** [**`IDEA.md`**](IDEA.md)  
+📘 **Coming from ML / NLP or new to meshes, PDEs, and AMR? Read the visual plain-English guide:** [**`GUIDE.md`**](GUIDE.md)
 
 ![Neural AMR High-Level Concept](outputs/manifold_amr_concept.png)
 
@@ -31,11 +32,12 @@ $$\hat{y}_L(x) = f_0(x) + \sum_{d=1}^{L} \left(\prod_{k=1}^{d} g_k(x, h_{k-1})\r
 
 | Path | Description |
 | :--- | :--- |
+| [`GUIDE.md`](GUIDE.md) | Visual, plain-English introduction to meshes, AMR, `NeuralAMRNet`, novelty vs. prior work, and all 8 experiments (written for ML / NLP readers). |
 | [`IDEA.md`](IDEA.md) | Complete mathematical formulation, derivations, 3-seed benchmark tables (`01`–`07`), and 5-seed orthogonal component ablations (`08`). |
 | [`src/manifold_amr/`](src/manifold_amr/) | Core library: [`amr.py`](src/manifold_amr/amr.py) (`NeuralAMRNet`, `NeuralAMRHead`, `query_roi`, CUDA Graph modes), [`gates.py`](src/manifold_amr/gates.py) ($C^2$ quintic gate), [`conflict.py`](src/manifold_amr/conflict.py) (weighted conflict, kurtosis, Wilson–Hilferty $\chi^2_{K_{\text{eff}}}$ calibration), [`active.py`](src/manifold_amr/active.py) (Veach–Guibas MIS weights), [`router.py`](src/manifold_amr/router.py) (optional `C2PrototypePatchRouter`), [`baselines.py`](src/manifold_amr/baselines.py). |
-| [`experiments/`](experiments/) | Reproducible benchmark & ablation scripts (`01`–`08`) and [`generate_concept_diagram.py`](experiments/generate_concept_diagram.py). |
+| [`experiments/`](experiments/) | Reproducible benchmark & ablation scripts (`01`–`08`), [`generate_concept_diagram.py`](experiments/generate_concept_diagram.py), and [`generate_pedagogical_figures.py`](experiments/generate_pedagogical_figures.py). |
 | [`tests/`](tests/) | `28` unit tests verifying mathematical, $C^2$ smoothness, MIS, ROI-safe CUDA-Graph, Fixed-Depth, `NeuralAMRHead`, and SOTA operator invariants. |
-| [`outputs/`](outputs/) | Publication-grade figures generated across all eight benchmark & ablation suites. |
+| [`outputs/`](outputs/) | Publication-grade figures generated across all eight benchmark & ablation suites plus pedagogical diagrams. |
 
 ## Quick Start
 
@@ -45,6 +47,7 @@ uv run pytest -v
 uv run ruff check src tests experiments
 uv run mypy src tests experiments
 uv run python experiments/generate_concept_diagram.py
+uv run python experiments/generate_pedagogical_figures.py
 uv run python -u experiments/01_multiscale_probe.py
 uv run python -u experiments/02_physical_stiffness.py
 uv run python -u experiments/03_active_and_pinn.py
