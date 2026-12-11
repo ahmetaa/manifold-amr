@@ -37,20 +37,20 @@
 \begin{abstract}
 Physical fields, PDE solutions, and robotic dynamics are typically smooth across $85\text{--}95\%$ of their domain, with sharp transitions---shockwaves, thin boundary layers, and rigid-body contact impacts---confined to small $2\text{--}15\%$ regions. Standard neural architectures struggle with this imbalance. Spatial octrees and hash grids subdivide every coordinate axis ($2^D$), which works well in $2\text{D}$ or $3\text{D}$ but explodes in higher dimensions ($D \ge 5$). Global high-frequency networks (\texttt{FourierMLP}, \texttt{SIREN}) capture sharp jumps but overfit noise across the smooth bulk, while Mixture-of-Experts (MoE) routers enforce uniform load balancing that fights naturally skewed physical events. Worse, under a fixed data budget, zooming model capacity into a thin region does little good if training data remains spread uniformly across space---a bottleneck we call the \emph{Finite-Sample AMR Paradox}.
 
-We introduce \textbf{Manifold-Localized Neural Adaptive Mesh Refinement} (\texttt{NeuralAMRNet}), which replaces $2^D$ spatial grids with a learned, $C^2$-smooth quintic error gate $g_d(x, h_{d-1}) \in [0, 1]$. A compact coarse trunk predicts the smooth bulk everywhere, while fine-scale residual modules run \emph{only} where the gate detects high coarse error---saving compute with exact zero FLOPs on smooth inputs while keeping second spatial derivatives continuous ($\nabla_x^2 \hat{y}$). The same gate serves two further roles: it attaches in three lines of code as a local boundary-layer head (\texttt{NeuralAMRHead}) onto existing neural operators, and it guides unbiased active data collection via Multiple Importance Sampling (MIS). Across eight multi-seed benchmarks ($D = 2$ to $24$), attaching \texttt{NeuralAMRHead} ($2.4\%$ active vertices) to ICML 2026 \texttt{Transolver-3} cuts \emph{AirfRANS} airfoil near-wall error by $\mathbf{22.1\%}$ and leading-edge suction-cliff error by $\mathbf{30.1\%}$ while using $17.3\%$ fewer FLOPs than \texttt{Transolver-1}. Standalone, active \texttt{NeuralAMRNet} beats $100\%$-data dense \texttt{ResNet}s on real hardware cube-tossing trajectories using $4\times$ less data, and boosts \texttt{HalfCheetah-v5} closed-loop GPU MPPI return by $+56\%$ over uniform \texttt{ResNet-L} ($460.6$ vs.\ $296.0$) at $\mathbf{80.0\text{--}81.4\,\text{Hz}}$ ($4.8\times$ faster than $5\times$ Deep Ensembles and $1.65\times$ faster than \texttt{ResNet-L}). Code and benchmarks: \coderepo.
+We introduce \textbf{Manifold-Localized Neural Adaptive Mesh Refinement} (\texttt{NeuralAMRNet}), which replaces $2^D$ spatial grids with a learned, $C^2$-smooth quintic error gate $g_d(x, h_{d-1}) \in [0, 1]$. A compact coarse trunk predicts the smooth bulk everywhere, while fine-scale residual modules run \emph{only} where the gate detects high coarse error---saving compute with exact zero FLOPs on smooth inputs while keeping second spatial derivatives continuous ($\nabla_x^2 \hat{y}$). The same gate serves two further roles: it attaches in three lines of code as a local boundary-layer head (\texttt{NeuralAMRHead}) onto existing neural operators, and it guides unbiased active data collection via Multiple Importance Sampling (MIS). Across eight multi-seed benchmarks ($D = 2$ to $24$), attaching \texttt{NeuralAMRHead} ($2.4\%$ active vertices) to ICML 2026 \texttt{Transolver-3} cuts \emph{AirfRANS} airfoil near-wall error by $\mathbf{22.1\%}$ and leading-edge suction-cliff error by $\mathbf{30.1\%}$ while using $17.3\%$ fewer FLOPs than \texttt{Transolver-1}. Standalone, active \texttt{NeuralAMRNet} beats $100\%$-data dense \texttt{ResNet}s on real hardware cube-tossing trajectories using $4\times$ less data, and boosts \texttt{HalfCheetah-v5} closed-loop GPU MPPI return by $+56\%$ over uniform \texttt{ResNet-L} ($460.6$ vs.\ $296.0$) at $\mathbf{80.0\text{--}81.4\,\text{Hz}}$ ($4.8\times$ faster than $5\times$ Deep Ensembles and $1.65\times$ faster than \texttt{ResNet-L}). Code is available at \coderepo.
 \end{abstract}
 
 \section{Introduction}
 \label{sec:intro}
 
-Many continuous systems in science and engineering are ``easy almost everywhere, and very hard in a few thin places.'' Consider airflow around an aircraft wing: centimeters away from the surface, velocity and pressure vary gently, yet inside a millimeter-thin boundary layer near the leading edge, pressure drops precipitously \cite{bonnet2022airfrans}. Or consider a legged robot: while swinging through the air, limbs follow smooth ballistic motion, until the instant a foot strikes the ground ($\text{gap}(x) = 0$) and triggers stiff frictional contact forces \cite{pfrommer2020contactnets,todorov2012mujoco}. In both settings, sharp high-frequency structure occupies only $2\text{--}15\%$ of the state space.
+Many continuous systems in science and engineering are smooth across nearly their entire domain, with sharp transitions concentrated in thin regions. Around an aircraft wing, velocity and pressure vary gently across the outer freestream, yet drop precipitously inside a millimeter-thin boundary layer near the leading edge \cite{bonnet2022airfrans}. Similarly, a legged robot follows smooth ballistic motion during swing phases until a foot strikes the ground ($\text{gap}(x) = 0$) and triggers stiff frictional contact forces \cite{pfrommer2020contactnets,todorov2012mujoco}. In both settings, high-frequency structure occupies only $2\text{--}15\%$ of the state space.
 
-In classical scientific computing, \emph{Adaptive Mesh Refinement} (AMR) \cite{berger1984adaptive} handles this imbalance naturally: solve on a coarse grid first, measure where local error is large, and refine the mesh \emph{only} inside those trouble spots. Bringing this idea to neural networks in moderate-to-high dimensions ($D \in [5, 30]$), however, runs into four practical obstacles:
+In classical scientific computing, \emph{Adaptive Mesh Refinement} (AMR) \cite{berger1984adaptive} addresses this imbalance directly: solve on a coarse grid first, estimate where local error is large, and refine resolution \emph{only} inside those regions. Extending AMR to neural networks in moderate-to-high dimensions ($D \in [5, 30]$), however, encounters four obstacles:
 \begin{enumerate}[leftmargin=1.6em,itemsep=2pt,topsep=3pt]
-  \item \textbf{The $2^D$ Wall of Spatial Grids:} Octrees \cite{martel2021acorn} and multi-resolution hash grids (\texttt{Instant-NGP} \cite{muller2022instant}, \texttt{PermutoSDF} \cite{rosu2023permutosdf}) divide coordinate axes into $2^D$ boxes or $D+1$ simplices. While remarkably effective in $2\text{D}$ and $3\text{D}$, a single octree split in a $23\text{D}$ robot control space creates $2^{23} \approx 8.4 \times 10^6$ cells.
-  \item \textbf{Bulk Noise Overfitting in Spectral MLPs:} Standard MLPs learn low frequencies first \cite{rahaman2019spectral}. Adding global sinusoidal features (\texttt{FourierMLP} \cite{tancik2020fourier}, \texttt{SIREN} \cite{sitzmann2020implicit}) sharpens shocks, but leaves high-frequency basis functions active across the $90\%$ smooth bulk, where they overfit sensor noise.
-  \item \textbf{Mismatched Routing in Conditional Compute:} Network growth methods (\texttt{Net2Net} \cite{chen2016net2net}, \texttt{GradMax} \cite{evci2022gradmax}) widen layers for all inputs equally. Meanwhile, sparse routers from language modeling (\texttt{Switch MoE} \cite{fedus2022switch}, \texttt{Mixture-of-Depths} \cite{raposo2024mixture}) penalize uneven usage or apply hard Top-$k$ cutoffs whose spatial derivatives blow up.
-  \item \textbf{The Finite-Sample AMR Paradox:} Suppose a local subnetwork successfully isolates a $5\%$ shock or contact region $\Omega_1 \subset \R^D$. In a uniform dataset of $N$ points, only $0.05 N$ examples actually fall inside $\Omega_1$---starving the local module of training data. Yet if we instead collect data using standard ensemble variance ($5\times$ Deep Ensembles), queries pile up inside extreme impact states and miss the subtle $\text{gap}(x) \approx 0$ boundary where contact begins.
+  \item \textbf{The $2^D$ Wall of Spatial Grids:} Octrees \cite{martel2021acorn} and multi-resolution hash grids (\texttt{Instant-NGP} \cite{muller2022instant}, \texttt{PermutoSDF} \cite{rosu2023permutosdf}) partition coordinate axes into $2^D$ boxes or $D+1$ simplices. While highly effective in $2\text{D}$ and $3\text{D}$, a single octree split in a $23\text{D}$ robot control space creates $2^{23} \approx 8.4 \times 10^6$ cells.
+  \item \textbf{Bulk Noise Overfitting in Spectral MLPs:} Standard MLPs exhibit low-frequency spectral bias \cite{rahaman2019spectral}. Global sinusoidal encodings (\texttt{FourierMLP} \cite{tancik2020fourier}, \texttt{SIREN} \cite{sitzmann2020implicit}) resolve sharp fronts, but leave high-frequency basis functions active across the $90\%$ smooth bulk, where they overfit noise.
+  \item \textbf{Mismatched Routing in Conditional Compute:} Global growth methods (\texttt{Net2Net} \cite{chen2016net2net}, \texttt{GradMax} \cite{evci2022gradmax}) widen layers uniformly across all inputs. Meanwhile, sparse token routers (\texttt{Switch MoE} \cite{fedus2022switch}, \texttt{Mixture-of-Depths} \cite{raposo2024mixture}) enforce uniform load balancing or discrete Top-$k$ cutoffs that break spatial derivatives.
+  \item \textbf{The Finite-Sample AMR Paradox:} Even if a local subnetwork isolates a $5\%$ shock or contact region $\Omega_1 \subset \R^D$, a uniform dataset of $N$ samples places only $0.05 N$ points inside $\Omega_1$---starving the local module of supervision. Conversely, acquiring data via standard ensemble variance ($5\times$ Deep Ensembles) concentrates queries deep inside extreme impacts while under-sampling the $\text{gap}(x) \approx 0$ contact-onset boundary.
 \end{enumerate}
 
 \begin{figure}[t]
@@ -62,25 +62,25 @@ In classical scientific computing, \emph{Adaptive Mesh Refinement} (AMR) \cite{b
   \vspace{-0.25cm}
 \end{figure}
 
-Our key insight is that a \emph{single} self-supervised, $C^2$-smooth error gate can coordinate both \textbf{where the network spends compute} and \textbf{where it collects training data} (Figure~\ref{fig:overview}). Rather than partitioning ambient coordinates, the gate learns the level set of points where the coarse model's prediction error is high, carving out curved refinement collars directly in $\R^D$ with $O(D)$ parameters. Specifically, we contribute:
+Our central idea is that a \emph{single} self-supervised, $C^2$-smooth error gate can coordinate both \textbf{where the network allocates compute} and \textbf{where it acquires training data} (Figure~\ref{fig:overview}). Rather than partitioning ambient coordinates, the gate learns the level set of inputs where coarse prediction error is high, defining curved refinement collars directly in $\R^D$ with $O(D)$ parameters. Our main contributions are:
 \begin{itemize}[leftmargin=1.5em,itemsep=2pt,topsep=3pt]
-  \item \textbf{A Decoupled $C^2$ Multi-Scale Hierarchy \& 3-Line Operator Head (\S\ref{sec:method_arch}):} We design \texttt{NeuralAMRNet} and its single-level plug-in \texttt{NeuralAMRHead}. Stop-gradient decoupling keeps high-frequency residuals from corrupting the coarse model, while a quintic smoothstep gate provides exact zero-FLOP early exit alongside continuous second derivatives for physics losses.
-  \item \textbf{Unbiased Gate-Driven Active Sampling (\S\ref{sec:method_active}):} Using the learned gate $g_1(x) > 0$ to propose new simulator or sensor queries---reweighted via Veach--Guibas Multiple Importance Sampling (MIS)---enriches rare shock and contact regions $3\text{--}8\times$ without biasing the smooth bulk, outperforming $5\times$ Deep Ensembles as a data-acquisition oracle at single-model cost.
+  \item \textbf{Decoupled $C^2$ Multi-Scale Hierarchy and Operator Plug-In Head (\S\ref{sec:method_arch}):} We introduce \texttt{NeuralAMRNet} and its single-level plug-in \texttt{NeuralAMRHead}. Stop-gradient decoupling prevents high-frequency residuals from perturbing the coarse model, while a quintic smoothstep gate yields exact zero-FLOP early exit with continuous second derivatives.
+  \item \textbf{Unbiased Gate-Driven Active Sampling (\S\ref{sec:method_active}):} Querying new simulator or solver evaluations where $g_1(x) > 0$---reweighted via Veach--Guibas Multiple Importance Sampling (MIS)---enriches rare shock and contact regions $3\text{--}8\times$ without biasing global risk, outperforming $5\times$ Deep Ensembles as an acquisition oracle at single-model cost.
   \item \textbf{Zero-Sync, ROI-Safe Triton GPU Execution (\S\ref{sec:method_gpu}):} Multi-CTA Triton stream compaction keeps active counts exclusively on-chip (\texttt{k\_gpu[0]}), unifying fast \texttt{forward(x)} and $100\%$-active \texttt{query\_roi(x)} inside one static \texttt{CUDAGraph} with zero host synchronizations and zero dropped tokens.
-  \item \textbf{Candid Scope Mapping \& SOTA Plug-In Gains (\S\ref{sec:experiments}):} Across eight multi-seed benchmarks, we show both where domain-specialized methods (\texttt{Instant-NGP} in $2\text{D}$, analytical \texttt{LCPContactNet}, dense grid \texttt{CNO}) remain preferable and where \texttt{NeuralAMR} excels---both standalone in $D \ge 6$ robotics/shocks and as a $2.4\%$-duty-cycle head boosting ICML'26 \texttt{Transolver-3}.
+  \item \textbf{Multi-Domain Evaluation and Applicability Analysis (\S\ref{sec:experiments}--\S\ref{sec:conclusion}):} Across eight multi-seed benchmarks, we demonstrate gains both standalone in $D \ge 6$ robotics and fluid shocks and as a $2.4\%$-duty-cycle head on ICML'26 \texttt{Transolver-3}, while characterizing regimes where specialized spatial grids (\texttt{Instant-NGP}, \texttt{CNO}) or analytical contact solvers (\texttt{LCPContactNet}) remain preferable.
 \end{itemize}
 
 \section{Related Work}
 \label{sec:related}
 
 \paragraph{Spatial Grids and Implicit Neural Representations.}
-Classical Berger--Oliger AMR \cite{berger1984adaptive} and neural coordinate grids such as \texttt{ACORN} \cite{martel2021acorn}, \texttt{Instant-NGP} \cite{muller2022instant}, and \texttt{PermutoSDF} \cite{rosu2023permutosdf} store local features in spatial trees or hash tables. As our experiments confirm (\S\ref{sec:exp_ablations}), \texttt{Instant-NGP} is hard to beat on dense $2\text{D}$ fields ($9\times$ lower error than smooth MLPs). Beyond $D \ge 5$, however, $2^D$ hypercube and $D+1$ simplex lookups suffer from severe cell sparsity and hash collisions under scattered data. \texttt{NeuralAMRNet} sidesteps spatial tiling by defining refinement regions implicitly via neural level sets $\{x \in \R^D : z_d(x, h_{d-1}) > 0\}$.
+Classical Berger--Oliger AMR \cite{berger1984adaptive} and neural coordinate grids such as \texttt{ACORN} \cite{martel2021acorn}, \texttt{Instant-NGP} \cite{muller2022instant}, and \texttt{PermutoSDF} \cite{rosu2023permutosdf} store local features in spatial trees or hash tables. As our experiments confirm (\S\ref{sec:exp_scaling}), \texttt{Instant-NGP} excels on dense $2\text{D}$ fields ($9\times$ lower error than smooth MLPs). Beyond $D \ge 5$, however, $2^D$ hypercube and $D+1$ simplex lookups suffer from severe cell sparsity and hash collisions under scattered data. \texttt{NeuralAMRNet} avoids spatial tiling by defining refinement regions implicitly through neural level sets $\{x \in \R^D : z_d(x, h_{d-1}) > 0\}$.
 
 \paragraph{Dynamic Growth and Conditional Computation.}
-Network-growth methods (\texttt{Net2Net} \cite{chen2016net2net}, \texttt{GradMax} \cite{evci2022gradmax}) add neurons globally, increasing cost on easy and hard inputs alike. Sparse token routers (\texttt{Switch MoE} \cite{fedus2022switch}, \texttt{Mixture-of-Depths} \cite{raposo2024mixture}) allocate compute conditionally, but rely on load-balancing penalties or discrete Top-$k$ selection tailored to text tokens. On physical fields, forced load balancing pulls capacity away from the $90\%$ smooth bulk, while hard Top-$k$ jumps break second-order PDE derivatives and gradient-based control.
+Network-growth methods (\texttt{Net2Net} \cite{chen2016net2net}, \texttt{GradMax} \cite{evci2022gradmax}) expand layer width globally, increasing inference cost on smooth and sharp inputs alike. Sparse token routers (\texttt{Switch MoE} \cite{fedus2022switch}, \texttt{Mixture-of-Depths} \cite{raposo2024mixture}) allocate compute conditionally, but rely on load-balancing penalties or discrete Top-$k$ selection designed for language modeling. On physical fields, load balancing diverts capacity away from the $90\%$ smooth bulk, whereas discrete Top-$k$ thresholds introduce discontinuities that break second-order PDE derivatives and gradient-based planning.
 
 \paragraph{Adaptive Physics Sampling and Geometric Neural Operators.}
-Adaptive PINN sampling (\texttt{PINN-RAR} \cite{lu2021deepxde}, \texttt{PINN-RAD} \cite{wu2023comprehensive}) scans candidate pools using expensive second-order autograd PDE residuals and trains uniform networks without importance-weight correction. On unstructured aerodynamic meshes, Physics-Attention Transformers---\texttt{Transolver} \cite{wu2024transolver} and \texttt{Transolver-3} \cite{zhou2026transolver3}---capture long-range flow physics by pooling $N$ mesh vertices into $G$ learned physical slices. Because compressing thousands of vertices into $G = 16$ global slices slightly smooths razor-sharp leading-edge pressure cliffs, attaching a local \texttt{NeuralAMRHead} complements global slice attention cleanly.
+Adaptive PINN sampling (\texttt{PINN-RAR} \cite{lu2021deepxde}, \texttt{PINN-RAD} \cite{wu2023comprehensive}) scores candidate pools via expensive second-order autograd PDE residuals and trains uniform networks without importance-weight correction. On unstructured aerodynamic meshes, Physics-Attention Transformers---\texttt{Transolver} \cite{wu2024transolver} and \texttt{Transolver-3} \cite{zhou2026transolver3}---capture global flow transport by pooling $N$ mesh vertices into $G$ learned physical slices. Because compressing thousands of vertices into $G = 16$ global slices slightly smooths sharp leading-edge pressure gradients, attaching a local \texttt{NeuralAMRHead} complements global slice attention cleanly.
 
 \section{Manifold-Localized Neural AMR}
 \label{sec:method}
@@ -88,48 +88,48 @@ Adaptive PINN sampling (\texttt{PINN-RAR} \cite{lu2021deepxde}, \texttt{PINN-RAD
 \subsection{Architecture: Coarse Trunk, Decoupled Residuals, and \texorpdfstring{$C^2$}{C2} Gates}
 \label{sec:method_arch}
 
-Given an input $x \in \R^D$ and target $y \in \R^K$, \texttt{NeuralAMRNet} starts with a compact, low-frequency coarse trunk $f_0 : \R^D \to \R^K$ (with hidden features $h_0(x) \in \R^{W_0}$) and adds $L$ nested local refinement levels:
+Given an input $x \in \R^D$ and target $y \in \R^K$, \texttt{NeuralAMRNet} pairs a compact, low-frequency coarse trunk $f_0 : \R^D \to \R^K$ (with latent features $h_0(x) \in \R^{W_0}$) with $L$ nested local refinement levels:
 \begin{equation}
   \label{eq:cascade}
   \hat{y}_L(x) \;=\; f_0(x) \;+\; \sum_{d=1}^{L} G_d(x)\,\Delta f_d\!\big(x,\, \sg(h_{d-1}(x))\big), \qquad G_d(x) \;=\; \prod_{k=1}^{d} g_k\!\big(x,\, \sg(h_{k-1}(x))\big).
 \end{equation}
-Here $\sg(\cdot)$ is the stop-gradient operator, $g_d \in [0, 1]$ is a scalar gate that opens only where level $d-1$ still makes large errors, and $\Delta f_d$ is a higher-frequency residual network. Because the cumulative gate $G_d$ is a product, if $g_1(x) = 0$ on a smooth input, levels $d = 1, \dots, L$ are \emph{all} skipped with zero FLOPs.
+Here $\sg(\cdot)$ denotes the stop-gradient operator, $g_d \in [0, 1]$ is a scalar gate that opens where level $d-1$ exhibits high prediction error, and $\Delta f_d$ is a higher-frequency residual core. Because the cumulative gate $G_d$ is multiplicative, $g_1(x) = 0$ skips all finer levels $d = 1, \dots, L$ with exact zero FLOPs.
 
-In its simplest \emph{Fixed-Depth} mode (\texttt{init\_levels = L}), all $L$ levels are created upfront and trained together in a standard \texttt{AdamW} loop with no hooks or mid-training surgery. Setting $L = 1$ on top of any external backbone $(y_{\text{bb}}, h_{\text{bb}}) = \mathcal{B}(x)$ gives \textbf{\texttt{NeuralAMRHead}}:
+In \emph{Fixed-Depth} mode (\texttt{init\_levels = L}), all $L$ levels are instantiated upfront and optimized jointly in a standard \texttt{AdamW} loop without backward hooks. Setting $L = 1$ atop any external backbone $(y_{\text{bb}}, h_{\text{bb}}) = \mathcal{B}(x)$ yields \textbf{\texttt{NeuralAMRHead}}:
 \begin{equation}
   \hat{y}(x) \;=\; y_{\text{bb}}(x) \;+\; g_1\!\big(x, \sg(h_{\text{bb}})\big)\,\Delta f_1\!\big(x, \sg(h_{\text{bb}})\big).
 \end{equation}
 
-\paragraph{Why Decouple Coarse and Fine Gradients?}
-If we trained Eq.~\eqref{eq:cascade} end-to-end without stop-gradients, large gradients from narrow shock fronts would flow back into the global trunk $f_0$, twisting its smooth representation and causing noise overfitting across the rest of the domain (a $+76.7\%$ error penalty in our ablations, \S\ref{sec:exp_ablations}). Instead, $f_0$ minimizes pure global MSE $\mathcal{L}_0 = \E_{\tilde{w}}[\|f_0(x) - y\|_2^2 / K]$ on its own, while each refinement core $\Delta f_d$ fits only the remaining detached residual $r_{d-1}(x) = y - \sg(\hat{y}_{d-1}(x))$. To represent both oscillatory waves and sharp contact kinks, $\Delta f_d$ scales input projections $z = W_h\,\sg(h_{d-1}) + W_x x$ by frequency $\omega_d = 2.2^d$ across a $(1/4, 1/4, 1/2)$ split of $\sin(\omega_d z_{\text{wave}})$, $\omega_d^{-1/2}\operatorname{SiLU}(\omega_d z_{\text{kink}})$, and $\operatorname{SiLU}(z_{\text{ctx}})$ channels, with a zero-initialized output layer so newly activated levels start at zero jump.
+\paragraph{Stop-Gradient Decoupling and Multi-Scale Basis.}
+Training Eq.~\eqref{eq:cascade} end-to-end without stop-gradients allows stiff gradients from narrow shock fronts to propagate into the global trunk $f_0$, distorting its smooth representation and inducing noise overfitting across the bulk (a $+76.7\%$ MSE degradation in our ablations, \S\ref{sec:exp_ablations}). Instead, $f_0$ minimizes global MSE $\mathcal{L}_0 = \E_{\tilde{w}}[\|f_0(x) - y\|_2^2 / K]$ independently, while each refinement core $\Delta f_d$ fits the detached residual $r_{d-1}(x) = y - \sg(\hat{y}_{d-1}(x))$. To capture both oscillatory waves and non-smooth contact kinks, $\Delta f_d$ scales input projections $z = W_h\,\sg(h_{d-1}) + W_x x$ by frequency $\omega_d = 2.2^d$ across a $(1/4, 1/4, 1/2)$ channel split of $\sin(\omega_d z_{\text{wave}})$, $\omega_d^{-1/2}\operatorname{SiLU}(\omega_d z_{\text{kink}})$, and $\operatorname{SiLU}(z_{\text{ctx}})$, with a zero-initialized readout layer so newly activated levels preserve continuity at initialization.
 
-\paragraph{Learning Where to Open Without Labels.}
-How does gate $g_d$ know where to open if nobody labels the shocks or contact surfaces? We train $g_d$ as an automatic error detector. At each step, we compute the parent level's detached squared error $e_{d-1}(x) = \|\sg(\hat{y}_{d-1}(x)) - y\|_2^2 / K$ and compare it against the running average error $\bar{e}_{d-1}$. Raw gate logits $z_d(x, \sg(h_{d-1}))$ are trained with binary cross-entropy ($\text{pos\_weight} = 2.0$) to predict the exceedance event $\mathbb{I}[e_{d-1}(x) > \tau_{\text{eff}}\bar{e}_{d-1}]$. For multi-output tasks ($K > 1$), averaging $K$ noisy channels narrows random error fluctuations around $\bar{e}_{d-1}$; we adjust $\tau_{\text{eff}}(K_{\text{eff}})$ from the 1D baseline $\tau_{\text{refine}} = 1.65$ via a shock-filtered, covariance-aware Satterthwaite--Welch and Wilson--Hilferty $\chi^2_{K_{\text{eff}}}$ calibration \cite{wilson1931distribution} (Appendix~\ref{app:proofs}). This keeps optimal gate logits negative ($z_d^* < 0$) under correlated Gaussian noise across any output dimension, so the gate stays closed on noisy smooth regions.
+\paragraph{Self-Supervised Error-Exceedance Gating.}
+Gate $g_d$ discovers refinement regions without ground-truth shock or contact labels by predicting where the parent level's detached squared error $e_{d-1}(x) = \|\sg(\hat{y}_{d-1}(x)) - y\|_2^2 / K$ exceeds its running average $\bar{e}_{d-1}$. Raw gate logits $z_d(x, \sg(h_{d-1}))$ are trained via binary cross-entropy ($\text{pos\_weight} = 2.0$) against the exceedance indicator $\mathbb{I}[e_{d-1}(x) > \tau_{\text{eff}}\bar{e}_{d-1}]$. For multi-output regression ($K > 1$), channel averaging concentrates random noise fluctuations around $\bar{e}_{d-1}$; we calibrate $\tau_{\text{eff}}(K_{\text{eff}})$ from the 1D baseline $\tau_{\text{refine}} = 1.65$ via a shock-filtered, covariance-aware Satterthwaite--Welch and Wilson--Hilferty $\chi^2_{K_{\text{eff}}}$ transformation \cite{wilson1931distribution} (Appendix~\ref{app:proofs}). This guarantees strictly negative Bayes-optimal gate logits ($z_d^* < 0$) under correlated Gaussian noise across any output dimension, keeping gates closed on noisy smooth regions.
 
-\paragraph{Why a $C^2$ Quintic Gate?}
-A standard sigmoid gate $\sigma(z_d)$ is smooth, but it never reaches exact zero---meaning we can never skip $\Delta f_d$ to save FLOPs. Conversely, a hard threshold or $\operatorname{ReLU}$ cutoff hits exact zero, but introduces a sharp corner whose second derivative spikes to infinity, breaking second-order PDE losses ($\hat{u}_{xx}$) and smooth trajectory optimization. We get both properties at once by mapping $z_d$ onto $[0, 1]$ via $t = \clamp(2.5\,\sigma(z_d) - 1.25,\, 0,\, 1)$ and applying Perlin's quintic smoothstep \cite{perlin2002improving}:
+\paragraph{Compact-Support $C^2$ Quintic Gate.}
+A standard sigmoid $\sigma(z_d)$ is smooth everywhere but never vanishes identically, preventing zero-FLOP early exit. Conversely, hard thresholding or $\operatorname{ReLU}$ gating achieves exact sparsity but introduces derivative discontinuities that corrupt second-order PDE residuals ($\hat{u}_{xx}$) and trajectory optimization. We obtain both exact compact support and $C^2$ smoothness by mapping $z_d$ onto $[0, 1]$ via $t = \clamp(2.5\,\sigma(z_d) - 1.25,\, 0,\, 1)$ followed by Perlin's quintic smoothstep \cite{perlin2002improving}:
 \begin{equation}
   \label{eq:quintic}
   g_d(z_d) \;=\; \psi_{C^2}(t) \;=\; 6t^5 - 15t^4 + 10t^3 \;\in\; [0, 1].
 \end{equation}
-Because both $\psi'_{C^2}$ and $\psi''_{C^2}$ vanish at $t = 0$ and $t = 1$, $g_d$ is \textbf{identically zero} whenever $z_d \le 0$ (exact early exit), \textbf{identically one} for $z_d \ge \ln 9$, and twice continuously differentiable everywhere in between (Proposition~1, Appendix~\ref{app:proofs}). At deployment, an optional affine fusion $z_{\text{deploy}} = \alpha(z_d + \Delta b)$ folded into the gate's final linear layer (\texttt{calibrate\_target\_duty}) shifts the active duty cycle at zero runtime FLOPs while preserving interior saturation ($g_d = 1$).
+Because $\psi'_{C^2}$ and $\psi''_{C^2}$ vanish at both $t = 0$ and $t = 1$, $g_d$ is \textbf{identically zero} for $z_d \le 0$ (exact early exit), \textbf{identically one} for $z_d \ge \ln 9$, and twice continuously differentiable everywhere (Proposition~1, Appendix~\ref{app:proofs}). At deployment, an optional affine fusion $z_{\text{deploy}} = \alpha(z_d + \Delta b)$ folded into the gate's final linear layer (\texttt{calibrate\_target\_duty}) adjusts the active duty cycle at zero runtime FLOPs while preserving interior saturation ($g_d = 1$).
 
-\paragraph{Smooth Collar Training and Optional Dynamic Growth.}
-Inside the transition zone $0 < g_d < 1$, multiplying $\Delta f_d$ by a partially open gate attenuates its output, yet dividing the target residual by $g_d$ would blow up as $g_d \to 0^+$. We therefore train $\Delta f_d$ with a gently damped collar loss ($\lambda_{\text{collar}} = 0.10$):
+\paragraph{Smooth Collar Regularization and Optional Dynamic Growth.}
+Within the transition collar $0 < g_d < 1$, multiplying $\Delta f_d$ by $g_d$ attenuates its magnitude, whereas dividing the target residual by $g_d$ is ill-conditioned as $g_d \to 0^+$. We therefore supervise $\Delta f_d$ with a Tikhonov-damped collar objective ($\lambda_{\text{collar}} = 0.10$):
 \begin{equation}
   \label{eq:collar}
   \ell_{\text{core}, d}(x) \;=\; \mathbb{I}[g_d > 0]\,\big\|\sg(g_d)\Delta f_d(x) - r_{d-1}(x)\big\|_2^2 \;+\; \lambda_{\text{collar}}\big(1 - \sg(g_d)\big)^2 \|\Delta f_d(x)\|_2^2,
 \end{equation}
-which lets $\Delta f_d$ compensate smoothly on active shocks while decaying cleanly to zero as the gate closes. Finally, when the required depth $L$ is not known in advance (\texttt{init\_levels = 0}), an optional lightweight monitor checks whether per-sample gradients cancel each other out ($\rho_{\text{conflict}} \ge 0.78$ \cite{goodfellow2015efficient}) \emph{and} whether errors are heavy-tailed rather than Gaussian ($\text{kurtosis } \kappa_{\tilde{w}} \ge 4.2$), adding a new level only when both conditions persist (Appendix~\ref{app:proofs}).
+allowing $\Delta f_d$ to fit active shocks accurately while decaying smoothly to zero as the gate closes. When the refinement depth $L$ is not fixed in advance (\texttt{init\_levels = 0}), an optional conflict monitor tracks per-sample gradient cancellation ($\rho_{\text{conflict}} \ge 0.78$ \cite{goodfellow2015efficient}) jointly with residual heavy-tailedness ($\text{kurtosis } \kappa_{\tilde{w}} \ge 4.2$), instantiating a new level only when both persist (Appendix~\ref{app:proofs}).
 
 \subsection{Unbiased Active Data Collection via Veach--Guibas MIS}
 \label{sec:method_active}
 
-Localizing network capacity solves only half of the high-dimensional problem: if a contact boundary occupies $5\%$ of state space, uniform sampling still wastes $95\%$ of our simulator or sensor budget on easy free-flight states.
+Localizing model capacity addresses only half of the high-dimensional bottleneck: when a contact manifold occupies $5\%$ of state space, uniform sampling expends $95\%$ of the simulation or sensor budget on smooth free-flight trajectories.
 
-Because evaluating $g_1(x, h_0(x))$ requires no ground-truth label, we can use it directly to guide active data collection under a fixed total budget $N = N_{\text{unif}} + N_{\text{act}}$. First, we draw $N_{\text{unif}}$ uniform samples from the base distribution $p_0(x)$ to warm up the coarse trunk $f_0$ and gate $g_1$. Next, we screen cheap unlabelled candidate states and query the oracle (simulator or PDE solver) on $N_{\text{act}}$ points inside the active gate pocket $\Omega_1 = \{x : g_1(x) > 0\}$.
+Because evaluating $g_1(x, h_0(x))$ requires no target label, we use it directly as an active acquisition oracle under a fixed total budget $N = N_{\text{unif}} + N_{\text{act}}$. After drawing $N_{\text{unif}}$ uniform samples from $p_0(x)$ to train the coarse trunk $f_0$ and initial gate $g_1$, we screen unlabelled candidate states and query the simulator or solver on $N_{\text{act}}$ points inside the active collar $\Omega_1 = \{x : g_1(x) > 0\}$.
 
-Naively mixing uniform and pocket-focused data would skew the training distribution toward $\Omega_1$ and degrade predictions on the smooth bulk. Fortunately, we know the exact sampling probabilities: if $\Omega_1$ covers fraction $p_\Omega = \Prob_{p_0}(x \in \Omega_1)$ of the domain and $N_{\text{open}} \le N_{\text{act}}$ active queries land in $\Omega_1$ (with any candidate-pool shortfall $N_{\text{short}} = N_{\text{act}} - N_{\text{open}}$ drawn outside $\Omega_1$), the combined mixture density $q_{\text{mix}}(x)$ relative to $p_0(x)$ is:
+Combining uniform and collar-focused samples without reweighting shifts the empirical distribution toward $\Omega_1$ and degrades smooth-bulk accuracy. Let $p_\Omega = \Prob_{p_0}(x \in \Omega_1)$ denote the domain fraction of $\Omega_1$, with $N_{\text{open}} \le N_{\text{act}}$ active queries landing in $\Omega_1$ (and any finite-pool shortfall $N_{\text{short}} = N_{\text{act}} - N_{\text{open}}$ drawn from $\R^D \setminus \Omega_1$). The exact mixture density ratio relative to $p_0(x)$ is:
 \begin{equation}
   \label{eq:mis}
   \frac{q_{\text{mix}}(x)}{p_0(x)} \;=\;
@@ -138,98 +138,28 @@ Naively mixing uniform and pocket-focused data would skew the training distribut
     \dfrac{N_{\text{unif}} + N_{\text{short}} / (1 - p_\Omega)}{N}, & x \notin \Omega_1.
   \end{cases}
 \end{equation}
-Weighting each sample's loss by the inverse ratio $w_{\text{MIS}}(x) = [q_{\text{mix}}(x)/p_0(x)]^{-1}$ (the Veach--Guibas balance heuristic \cite{veach1995optimally,horvitz1952generalization}) makes the training objective an \textbf{exact unbiased estimator} of global risk $\E_{p_0}[\ell(x)]$, while giving the local core $3\text{--}8\times$ denser data inside $\Omega_1$.
+Weighting per-sample losses by the inverse Radon--Nikodym ratio $w_{\text{MIS}}(x) = [q_{\text{mix}}(x)/p_0(x)]^{-1}$ (the Veach--Guibas balance heuristic \cite{veach1995optimally,horvitz1952generalization}) yields an \textbf{exact unbiased estimator} of global risk $\E_{p_0}[\ell(x)]$ while providing $3\text{--}8\times$ denser supervision inside $\Omega_1$.
 
 \paragraph{Debiasing Slice Integrals in \texttt{Transolver-3}.}
-The same weight $w_{\text{MIS}}$ fixes a subtle failure mode in geometry-amortized neural operators. During training, \texttt{Transolver-3} \cite{zhou2026transolver3} subsamples $n \ll N_m$ vertices per CFD mesh to approximate spatial slice integrals $\int_{\mathcal{M}} w_{i,g} h_i\,d\mu(i)$. Oversampling boundary-layer vertices ($g_1 > 0$) without correction skews those integrals when tested on the full mesh. Passing $w_{\text{MIS}}(i)$ as vertex quadrature mass (\texttt{node\_mass}) restores the exact integral measure at zero test-time cost.
+The same importance weight $w_{\text{MIS}}$ resolves a sampling bias in geometry-amortized neural operators. During amortized training, \texttt{Transolver-3} \cite{zhou2026transolver3} subsamples $n \ll N_m$ vertices per CFD mesh to approximate spatial slice integrals $\int_{\mathcal{M}} w_{i,g} h_i\,d\mu(i)$. Oversampling boundary-layer vertices ($g_1 > 0$) without quadrature correction skews these slice integrals when evaluated on the full mesh. Supplying $w_{\text{MIS}}(i)$ as vertex quadrature mass (\texttt{node\_mass}) restores the unbiased integral measure at zero inference cost.
 
 \subsection{Zero-Sync, ROI-Safe Triton GPU Execution}
 \label{sec:method_gpu}
 
-In PyTorch, dynamic boolean indexing (\texttt{x[g > 0]}) stalls the CPU while waiting for the GPU to count active elements---a $\sim 3.9\,\text{ms}$ host-device synchronization on Ada GPUs that erases FLOP savings at small batch sizes. Conversely, gathering into a small fixed-cap buffer ($\hat{c}_d \ll 1$) avoids host syncs on average inputs, but silently drops active points when querying a concentrated shock front ($100\%$ active).
+In PyTorch, dynamic boolean indexing (\texttt{x[g > 0]}) stalls the CPU while waiting for the GPU to count active elements---a $\sim 3.9\,\text{ms}$ host-device synchronization on Ada GPUs that erases FLOP savings at moderate batch sizes. Conversely, gathering into a small fixed-cap buffer ($\hat{c}_d \ll 1$) avoids host syncs on average inputs, but drops active points when querying a concentrated shock front ($100\%$ active).
 
-We eliminate both the host stall and the buffer-cap compromise via GPU-resident multi-CTA Triton stream compaction. A fused gate kernel evaluates Eq.~\eqref{eq:quintic} and writes per-block active counts; a prefix-sum scan packs active indices into full-capacity workspace buffers ($N_{\max} = B$) while keeping the exact active count $K_{\text{act}} = \texttt{k\_gpu[0]}$ exclusively in GPU memory. Downstream kernels read \texttt{k\_gpu[0]} on-chip so thread blocks past $\lceil K_{\text{act}} / B_M \rceil$ exit immediately: narrow physics and control cores ($W \le 64$) fuse the multi-block residual (and concurrent $M$-patch \texttt{Tree-AMR}) in registers, while wider cores ($W > 64$) pack contiguous active tiles for Tensor-Core GEMMs. Thus \texttt{forward(x)} and \texttt{query\_roi(x)} share \emph{one} static \texttt{CUDAGraph} with zero host syncs and zero dropped ROI tokens ($31.2\times$ faster than dynamic PyTorch masking).
+We eliminate both bottlenecks via GPU-resident multi-CTA Triton stream compaction. A fused gate kernel evaluates Eq.~\eqref{eq:quintic} and records per-block active counts; a prefix-sum scan packs active indices into full-capacity workspace buffers ($N_{\max} = B$) while keeping the active count $K_{\text{act}} = \texttt{k\_gpu[0]}$ exclusively in GPU memory. Downstream kernels read \texttt{k\_gpu[0]} on-chip so thread blocks beyond $\lceil K_{\text{act}} / B_M \rceil$ exit immediately: narrow physics and control cores ($W \le 64$) fuse the multi-block residual (and concurrent $M$-patch \texttt{Tree-AMR}) in registers, whereas wider cores ($W > 64$) pack contiguous active tiles for Tensor-Core GEMMs. Consequently, \texttt{forward(x)} and \texttt{query\_roi(x)} share \emph{one} static \texttt{CUDAGraph} with zero host syncs and zero dropped ROI tokens ($31.2\times$ faster than dynamic PyTorch masking).
 
 \section{Experiments}
 \label{sec:experiments}
 
-We test \texttt{NeuralAMRNet} and \texttt{NeuralAMRHead} across eight multi-seed benchmark suites covering synthetic stress tests, active data acquisition, supersonic and aerodynamic CFD, real hardware motion-capture, and closed-loop MuJoCo control. Additional probes, solver-free PINN experiments, and hardware crossover maps are provided in Appendices~\ref{app:probes}--\ref{app:hardware}.
+We evaluate \texttt{NeuralAMRNet} and \texttt{NeuralAMRHead} across eight multi-seed benchmark suites spanning supersonic and aerodynamic CFD, real hardware motion-capture, closed-loop MuJoCo control, dimensionality scaling, active data acquisition, and component ablations. Additional synthetic probes, solver-free PINN experiments, and GPU crossover maps appear in Appendices~\ref{app:probes}--\ref{app:hardware}.
 
-\subsection{Core Mechanisms, Active Acquisition, and Component Ablations}
-\label{sec:exp_ablations}
-
-\paragraph{Escaping the $2^D$ Grid Wall (and Knowing When Not to Split).}
-We first test a curved, non-axis-aligned shock manifold embedded in ambient dimensions $D \in \{2, 3, 5, 8, 16, 24\}$ under scattered sampling (Figure~\ref{fig:sota_all}A, Appendix~\ref{app:hardware}). In dense $2\text{D}$, multilinear \texttt{Instant-NGP} \cite{muller2022instant} wins decisively ($\text{MSE } 1.7\times 10^{-4}$ vs.\ $1.5\times 10^{-3}$), confirming that spatial hash grids are ideal in low dimensions. As dimension grows, however, both $2^D$ \texttt{Instant-NGP} and simplicial \texttt{PermutoSDF} \cite{rosu2023permutosdf} cross over by $D = 3\text{--}5$ and degrade badly by $D = 16\text{--}24$ ($\text{MSE } 0.448$), whereas \texttt{NeuralAMRNet} holds steady at $\text{MSE } 0.052$ ($\mathbf{8.6\times}$ lower error) using $3\times$ fewer FLOPs than a dense \texttt{ResNetMLP}. Conversely, when given a purely smooth $8\text{D}$ function corrupted by Gaussian noise ($\sigma = 0.20$, Table~\ref{tab:app_probes}), dynamic \texttt{NeuralAMRNet} triggers $\mathbf{0}$ false splits across all seeds.
-
-\begin{table}[t]
-  \centering
-  \caption{\textbf{Active Data Acquisition on $12\text{D}$ Frictional Contact ($4\text{K}$ Uniform $+ 3\text{K}$ Active Simulator Calls, $3$ Seeds).} Training an identical \texttt{ResNetMLP (Large)} on data collected by a \emph{single} \texttt{NeuralAMR} error gate beats datasets collected by $10$-pass \texttt{MC-Dropout} or a $5\times$ \texttt{Deep Ensemble}.}
-  \label{tab:active_3a}
-  \vspace{2pt}
-  \resizebox{\textwidth}{!}{%
-  \begin{tabular}{lcccccc}
-    \toprule
-    \textbf{Model / Acquisition Strategy} & \textbf{Contact Enrich} & \textbf{Infer FLOPs} & \textbf{1-Step All MSE} & \textbf{Stiff Contact MSE} & \textbf{Free-Flight MSE} & \textbf{20-Step Rollout $L_2$} \\
-    \midrule
-    \texttt{ResNetMLP (Large, Uniform 7K)} & $14.5\%$ & $39{,}440$ & $0.01100 \pm 0.00094$ & $0.0708$ & $0.00087$ & $1.2245 \pm 0.2395$ \\
-    \texttt{MCDropout (10-pass Active Var)} & $97.7\%$ & $20{,}160$ & $0.01191 \pm 0.00103$ & $0.0739$ & $0.00140$ & $0.7886 \pm 0.0323$ \\
-    \texttt{DeepEnsemble (5$\times$ Med, Active Var)} & $98.3\%$ & $100{,}800$ & $0.00562 \pm 0.00019$ & $0.0361$ & $\mathbf{0.00045}$ & $\mathbf{0.6993 \pm 0.0179}$ \\
-    \textbf{\texttt{NeuralAMR (Active Gate, Single)}} & $\mathbf{89.7\%}$ & $\mathbf{11{,}770}$ & $0.00767 \pm 0.00068$ & $0.0457$ & $0.00123$ & $0.8268 \pm 0.0228$ \\
-    \midrule
-    \texttt{ResNetMLP (L) + MCDropout Data} & $97.7\%$ & $39{,}440$ & $0.00585 \pm 0.00014$ & $0.0364$ & $0.00067$ & $0.7804 \pm 0.0730$ \\
-    \texttt{ResNetMLP (L) + 5$\times$ Ensemble Data} & $98.3\%$ & $39{,}440$ & $0.00585 \pm 0.00032$ & $0.0361$ & $0.00073$ & $0.7650 \pm 0.0692$ \\
-    \textbf{\texttt{ResNetMLP (L) + ActiveAMR Data}} & $\mathbf{89.7\%}$ & $39{,}440$ & $\mathbf{0.00515 \pm 0.00015}$ & $\mathbf{0.0319}$ & $0.00062$ & $0.7275 \pm 0.0681$ \\
-    \bottomrule
-  \end{tabular}}
-  \vspace{-0.2cm}
-\end{table}
-
-\paragraph{Why Error Level Sets Beat Greedy Ensemble Variance for Active Sampling.}
-Table~\ref{tab:active_3a} compares our single-model gate against $10$-pass \texttt{MC-Dropout} and a $5$-model \texttt{Deep Ensemble} on $12\text{D} \to 6\text{D}$ frictional contact under the same $7{,}000$-call simulator budget ($4\text{K}$ uniform $+ 3\text{K}$ active). Why does a single error gate collect \emph{better} training data than a $5\times$ ensemble? Ensemble disagreement is largest deep inside extreme, high-force penetrations, so variance-based acquisition packs $\sim 98\%$ of its queries there and neglects the $\text{gap}(x) \approx 0$ transition where contact turns on. Because \texttt{NeuralAMR}'s gate opens across the entire error collar, it captures both interior impacts ($89.7\%$) and onset transitions ($10.3\%$). As a result, an identical \texttt{ResNetMLP (Large)} trained on \texttt{ActiveAMR} data outperforms the same network trained on $5\times$ Ensemble data ($0.0319$ vs.\ $0.0361$ Contact MSE), while standalone \texttt{NeuralAMR} runs at $\mathbf{8.6\times}$ fewer FLOPs than the ensemble.
-
-\begin{figure}[t]
-  \centering
-  \includegraphics[width=\textwidth]{figures/exp08_component_ablations.png}
-  \vspace{-0.5cm}
-  \caption{\textbf{Five-Seed Component Ablations (Seeds $0\dots 4$).} \textbf{(A)} On a $12\text{D}$ shock manifold with $4\text{D}$ distractor noise, removing stop-gradient decoupling (\texttt{No detach}) raises error by $+76.7\%$, replacing the $C^2$ gate with a soft \texttt{Sigmoid} costs $2.91\times$ more FLOPs, and simple \texttt{Fixed-Depth} matches dynamic growth. \textbf{(B)} On $12\text{D}$ frictional contact, passive uniform data starves the contact regime ($3.19\times$ worse MSE), while dropping MIS weights biases free-flight predictions by $2.27\times$.}
-  \label{fig:ablations}
-  \vspace{-0.25cm}
-\end{figure}
-
-\begin{table}[t]
-  \centering
-  \caption{\textbf{Five-Seed Orthogonal Component Ablations (Seeds $0\dots 4$).} Capacity, optimizer, and sample budgets are held identical across all variants.}
-  \label{tab:ablations}
-  \vspace{2pt}
-  \resizebox{\textwidth}{!}{%
-  \begin{tabular}{lcccc|lcccc}
-    \toprule
-    \textbf{8A: $12\text{D}$ Shock $+ 4\text{D}$ Noise} & \textbf{FLOPs (Duty)} & \textbf{All MSE} & \textbf{Shock} & \textbf{Smooth} & \textbf{8B: $12\text{D}$ Contact ($4\text{K}+3\text{K}$)} & \textbf{All MSE} & \textbf{Contact} & \textbf{Free-Flight} & \textbf{20-Step Rollout} \\
-    \midrule
-    \textbf{Full \texttt{NeuralAMRNet} (Dynamic)} & $\mathbf{9{,}247}$ ($37.5\%$) & $\mathbf{0.00468 \pm .00090}$ & $0.01508$ & $0.00115$ & \textbf{Active Gate $+$ Exact MIS (Dyn)} & $\mathbf{0.01077 \pm .00143}$ & $\mathbf{0.06025}$ & $\mathbf{0.00238}$ & $0.7859 \pm .1146$ \\
-    \textbf{Fixed-Depth (\texttt{L=2}, $0$ Hooks)} & $\mathbf{9{,}357}$ ($34.8\%$) & $0.00491 \pm .00056$ & $0.01600$ & $\mathbf{0.00114}$ & \textbf{Fixed-Depth (\texttt{L=2}) Active $+$ MIS} & $0.01170 \pm .00154$ & $0.06596$ & $0.00250$ & $\mathbf{0.7780 \pm .1376}$ \\
-    Basis: Smooth \texttt{SiLU}-Only Core & $9{,}239$ ($37.5\%$) & $0.00466 \pm .00064$ & $0.01517$ & $0.00109$ & Active Gate \emph{without} MIS ($w \equiv 1$) & $0.01421 \pm .00129$ & $0.06611$ & $0.00540$ ($2.27\times$) & $0.8899 \pm .0918$ \\
-    Gate: Soft \texttt{Sigmoid} ($100\%$ Duty) & $26{,}864$ ($100\%$) & $0.00476 \pm .00090$ & $0.01503$ & $0.00127$ & Static Uniform $7\text{K}$ (Passive) & $0.03069 \pm .00270$ & $0.19227$ ($3.19\times$) & $0.00329$ & $1.0943 \pm .1527$ \\
-    Collar: Undamped ($\lambda_{\text{collar}} = 0$) & $8{,}995$ ($44.4\%$) & $0.00503 \pm .00081$ & $0.01633$ & $0.00119$ & \multicolumn{5}{l}{\footnotesize\emph{Note:} End-to-end coupled backprop (\texttt{detach\_coarse=False}) on \texttt{8A} degrades All MSE to $\mathbf{0.00827 \pm .00098}$ ($+76.7\%$, Smooth $0.00252$).} \\
-    \bottomrule
-  \end{tabular}}
-  \vspace{-0.2cm}
-\end{table}
-
-\paragraph{What Actually Matters? Five-Seed Component Ablations.}
-To verify that every piece of the architecture earns its keep, Figure~\ref{fig:ablations} and Table~\ref{tab:ablations} toggle one mechanism at a time across five random seeds:
-\begin{itemize}[leftmargin=1.5em,itemsep=1.5pt,topsep=2pt]
-  \item \emph{Stop-gradient decoupling is critical:} Letting shock gradients leak into $f_0$ (\texttt{No detach}) more than doubles smooth-bulk error and worsens overall MSE by $+76.7\%$.
-  \item \emph{Compact-support $C^2$ gating saves $2.9\times$ FLOPs:} Replacing $\psi_{C^2}$ with a standard \texttt{Sigmoid} keeps every level active at $100\%$ duty ($26{,}864$ vs.\ $9{,}247$ FLOPs).
-  \item \emph{Simple Fixed-Depth works just as well as dynamic growth:} Pre-allocating two levels (\texttt{init\_levels=2}, zero gradient hooks) matches dynamic growth within $5\%$ on \texttt{8A} with tighter seed variance and achieves the best $20$-step contact rollout on \texttt{8B} ($0.7780$). Notably, a standard \texttt{SiLU}-only residual core also performs comparably on smooth wavepackets, showing that gains come from the decoupled level-set hierarchy rather than fragile activation tuning.
-  \item \emph{Active querying and MIS weights need each other:} Passive sampling starves the contact pocket ($3.19\times$ higher Contact MSE), while active sampling \emph{without} MIS weights skews free-flight predictions by $2.27\times$.
-\end{itemize}
-
-\subsection{Compressible Fluid Shocks and Aerodynamic CFD Plug-In (\texttt{Transolver-3})}
+\subsection{Compressible Fluid Shocks and Aerodynamic CFD (\texttt{Transolver-3})}
 \label{sec:exp_cfd}
 
 \paragraph{\emph{PDEBench} Supersonic Shocks.}
-On \emph{PDEBench} $1\text{D}$ inviscid Compressible Navier--Stokes colliding shockwaves \cite{takamoto2022pdebench} under a $32{,}000$-point sensor budget ($14\text{K}$ uniform $+ 18\text{K}$ active), \texttt{NeuralAMRNet} concentrates $3.15\times$ more sensors onto shock fronts without human labels, cutting MSE by $\mathbf{29\%}$ compared to spectral \texttt{SpacetimeFNO1d} \cite{li2021fourier} ($0.1866$ vs.\ $0.2622$) with no Gibbs ringing and $2.8\times$ lower \texttt{NVIDIA L4} latency. When full regular grids ($1.80\text{M}$ points) are available, convolutional grid operators (\texttt{ModernResUNet1d} \cite{gupta2023towards}, \texttt{CNO1d} \cite{raonic2023convolutional}) naturally achieve lower global grid error (Figure~\ref{fig:sota_all}C), whereas \texttt{NeuralAMRNet} answers localized $256$-point shock-front queries $\mathbf{17\text{--}24\times}$ faster ($0.31\,\text{ms}$ via \texttt{query\_roi}) without evaluating the entire grid.
+On \emph{PDEBench} $1\text{D}$ inviscid Compressible Navier--Stokes colliding shockwaves \cite{takamoto2022pdebench} under a $32{,}000$-point sensor budget ($14\text{K}$ uniform $+ 18\text{K}$ active), \texttt{NeuralAMRNet} concentrates $3.15\times$ more sensors onto shock discontinuities without shock labels, reducing MSE by $\mathbf{29\%}$ relative to spectral \texttt{SpacetimeFNO1d} \cite{li2021fourier} ($0.1866$ vs.\ $0.2622$) without Gibbs ringing and at $2.8\times$ lower \texttt{NVIDIA L4} latency. When full regular grids ($1.80\text{M}$ points) are available, convolutional grid operators (\texttt{ModernResUNet1d} \cite{gupta2023towards}, \texttt{CNO1d} \cite{raonic2023convolutional}) naturally achieve lower global grid error (Figure~\ref{fig:sota_all}C), whereas \texttt{NeuralAMRNet} evaluates localized $256$-point shock-front queries $\mathbf{17\text{--}24\times}$ faster ($0.31\,\text{ms}$ via \texttt{query\_roi}) without computing the full grid.
 
 \begin{table}[t]
   \centering
@@ -260,24 +190,24 @@ On \emph{PDEBench} $1\text{D}$ inviscid Compressible Navier--Stokes colliding sh
   \centering
   \includegraphics[width=\textwidth]{figures/exp07e_transolver3_airfrans.png}
   \vspace{-0.5cm}
-  \caption{\textbf{Plug-In Synergy with ICML 2026 \texttt{Transolver-3} on \emph{AirfRANS} Airfoils ($3$ Seeds).} Adding our zero-sync $C^2$ \texttt{NeuralAMRHead} ($2.4\%$ active vertices, $+0.84\,\text{ms}$) to \texttt{Transolver-3} cuts Official Near-Wall MSE by $22.1\%$ and Suction-Cliff MSE by $30.1\%$, reaching $10.27\%$ surface pressure relative $L_2$ error.}
+  \caption{\textbf{Plug-In Evaluation with ICML 2026 \texttt{Transolver-3} on \emph{AirfRANS} Airfoils ($3$ Seeds).} Attaching the zero-sync $C^2$ \texttt{NeuralAMRHead} ($2.4\%$ active vertices, $+0.84\,\text{ms}$) to \texttt{Transolver-3} reduces Official Near-Wall MSE by $22.1\%$ and Suction-Cliff MSE by $30.1\%$, achieving $10.27\%$ surface pressure relative $L_2$ error.}
   \label{fig:transolver3}
   \vspace{-0.25cm}
 \end{figure}
 
-\paragraph{Boosting \texttt{Transolver} and \texttt{Transolver-3} on \emph{AirfRANS} Airfoils.}
-On \emph{AirfRANS} ($200$ train / $200$ unseen test NACA airfoils, $\sim 4{,}900$ unstructured vertices per mesh \cite{bonnet2022airfrans}), global mesh operators beat any pointwise MLP by $2.6\times$ because wing pressure depends on whole-airfoil circulation. Rather than competing with geometric transformers, \texttt{NeuralAMR} acts as a local boundary-layer magnifying glass for them (Table~\ref{tab:transolver3}, Figure~\ref{fig:transolver3}):
+\paragraph{Aerodynamic Boundary-Layer Refinement with \texttt{Transolver-3} (\emph{AirfRANS}).}
+On \emph{AirfRANS} ($200$ train / $200$ unseen test NACA airfoils, $\sim 4{,}900$ unstructured vertices per mesh \cite{bonnet2022airfrans}), global mesh operators outperform pointwise MLPs by $2.6\times$ because surface pressure depends on whole-airfoil circulation. Rather than replacing geometric transformers, \texttt{NeuralAMR} complements them as a localized boundary-layer module (Table~\ref{tab:transolver3}, Figure~\ref{fig:transolver3}):
 \begin{enumerate}[leftmargin=1.6em,itemsep=2pt,topsep=2pt]
-  \item \textbf{3-Line \texttt{NeuralAMRHead} on Full Meshes:} \texttt{Transolver-3} \cite{zhou2026transolver3} speeds up \texttt{Transolver-1} by compressing global transport through $G = 16$ physical slices ($-19.1\%$ FLOPs and $3.10\,\text{ms}$ cached surface queries), at the cost of slightly smoothing sharp leading-edge cliffs. Attaching our zero-sync Triton \texttt{NeuralAMRHead} wakes up on just $\mathbf{2.4\%}$ of vertices along the airfoil skin ($+2.2\%$ FLOPs, $+0.84\,\text{ms}$ latency---$2.1\times$ lower head overhead than eager masking and $\mathbf{17.3\%}$ fewer FLOPs than \texttt{Transolver-1}) and beats \emph{both} backbones on every metric across all seeds: $\mathbf{-22.1\%}$ Near-Wall MSE, $\mathbf{-30.1\%}$ Suction-Cliff MSE, and $\mathbf{10.27\%}$ surface pressure $L_2$ error.
-  \item \textbf{Sparse Sensor Selection:} When labels are available on only $40\text{K}$ vertices ($4.1\%$ of training points), choosing them with \texttt{NeuralAMR}'s gate cuts \texttt{Transolver-3} Near-Wall error by $\mathbf{19.0\%}$ and Suction-Cliff error by $\mathbf{20.3\%}$ with $2.3\times$ lower surface-pressure seed variance.
-  \item \textbf{Debiasing Mesh Subsampling:} Under extreme $n = 256$ per-mesh subsampling ($5.2\%$ amortization), naive boundary oversampling sharpens suction cliffs ($0.0612$) at the cost of a $+47\%$ full-volume bias ($0.0184 \to 0.0271$). Passing $w_{\text{MIS}}$ into \texttt{node\_mass} eliminates the volume bias ($0.0195$) and cuts Near-Wall seed variance by $5.8\times$ ($0.0098 \to 0.0017$), illustrating the classical importance-weighting bias--variance trade-off on tiny $256$-vertex draws.
+  \item \textbf{Full-Mesh \texttt{NeuralAMRHead} Plug-In:} \texttt{Transolver-3} \cite{zhou2026transolver3} accelerates \texttt{Transolver-1} by compressing global transport through $G = 16$ physical slices ($-19.1\%$ FLOPs and $3.10\,\text{ms}$ cached surface queries), at the cost of mildly smoothing leading-edge pressure cliffs. Attaching our zero-sync Triton \texttt{NeuralAMRHead} activates on just $\mathbf{2.4\%}$ of vertices along the airfoil surface ($+2.2\%$ FLOPs, $+0.84\,\text{ms}$ latency---$2.1\times$ lower head overhead than eager masking and $\mathbf{17.3\%}$ fewer FLOPs than \texttt{Transolver-1}) and improves over \emph{both} backbones on every metric: $\mathbf{-22.1\%}$ Near-Wall MSE, $\mathbf{-30.1\%}$ Suction-Cliff MSE, and $\mathbf{10.27\%}$ surface pressure $L_2$ error.
+  \item \textbf{Sparse Vertex Label Selection:} Under a $40\text{K}$-vertex label budget ($4.1\%$ of training points), active gate selection reduces \texttt{Transolver-3} Near-Wall error by $\mathbf{19.0\%}$ and Suction-Cliff error by $\mathbf{20.3\%}$ with $2.3\times$ lower surface-pressure seed variance.
+  \item \textbf{Debiasing Amortized Subsampling:} Under $n = 256$ per-mesh subsampling ($5.2\%$ amortization), naive boundary oversampling sharpens suction cliffs ($0.0612$) at the expense of a $+47\%$ full-volume bias ($0.0184 \to 0.0271$). Passing $w_{\text{MIS}}$ into \texttt{node\_mass} eliminates the volume bias ($0.0195$) and reduces Near-Wall seed variance by $5.8\times$ ($0.0098 \to 0.0017$), reflecting the classical importance-weighting bias--variance trade-off on small $256$-vertex draws.
 \end{enumerate}
 
-\subsection{Real Hardware Motion-Capture and Closed-Loop GPU MPPI Control}
+\subsection{Real-World Contact Dynamics and Closed-Loop GPU MPPI Control}
 \label{sec:exp_robotics}
 
-\paragraph{Real Hardware Cube-Tossing (\emph{ContactNets}).}
-On the UPenn \emph{ContactNets} dataset \cite{pfrommer2020contactnets} ($570$ physical $148\,\text{Hz}$ Vicon tosses of an acrylic cube; $15\text{D} \to 6\text{D}$ impulse prediction), large uniform MLPs overfit finite-difference camera noise during free flight. Using only a $25\%$ data budget ($10\%$ uniform $+ 15\%$ active with MIS weights), \texttt{NeuralAMRNet} concentrates $3.8\times$ more frames onto corner/edge impacts with zero contact labels and \textbf{beats a $100\%$-data \texttt{ResNetMLP (Large)} ($0.9439$ vs.\ $0.9827$ MSE) using $4\times$ less data and $3.5\times$ fewer FLOPs}. Comparing against gray-box \texttt{LCPContactNet} \cite{pfrommer2020contactnets} (Figure~\ref{fig:sota_all}B) also clarifies scope: when exact rigid-body mass matrices and complementarity solvers are known, \texttt{LCPContactNet} dominates single-body rollouts ($1.05\%$ ground penetration vs.\ $17.76\%$ black-box), whereas \texttt{NeuralAMRNet} applies to general multi-link systems without analytical contact geometry.
+\paragraph{Hardware Cube-Tossing (\emph{ContactNets}).}
+On the UPenn \emph{ContactNets} dataset \cite{pfrommer2020contactnets} ($570$ physical $148\,\text{Hz}$ Vicon tosses of an acrylic cube; $15\text{D} \to 6\text{D}$ impulse prediction), wide uniform MLPs overfit finite-difference camera noise during free flight. Using a $25\%$ data budget ($10\%$ uniform $+ 15\%$ active with MIS weights), \texttt{NeuralAMRNet} concentrates $3.8\times$ more frames onto corner and edge impacts without contact labels and \textbf{outperforms a $100\%$-data \texttt{ResNetMLP (Large)} ($0.9439$ vs.\ $0.9827$ MSE) using $4\times$ less data and $3.5\times$ fewer FLOPs}. Comparison against gray-box \texttt{LCPContactNet} \cite{pfrommer2020contactnets} (Figure~\ref{fig:sota_all}B) also delineates applicability: when rigid-body mass matrices and complementarity structure are known, \texttt{LCPContactNet} achieves superior single-body rollouts ($1.05\%$ ground penetration vs.\ $17.76\%$ black-box), whereas \texttt{NeuralAMRNet} applies directly to multi-link robots without analytical contact geometry.
 
 \begin{table}[t]
   \centering
@@ -308,25 +238,97 @@ On the UPenn \emph{ContactNets} dataset \cite{pfrommer2020contactnets} ($570$ ph
   \centering
   \includegraphics[width=0.96\textwidth]{figures/exp04b_mujoco_mppi_control.png}
   \vspace{-0.4cm}
-  \caption{\textbf{Closed-Loop MuJoCo \texttt{MPPI ($B=512 \times H=25$)} Control.} Zero-sync Triton \texttt{NeuralAMR} and concurrent $4$-patch \texttt{Tree-AMR} boost \texttt{HalfCheetah-v5} return by $+56\%$ over uniform \texttt{ResNetMLP (Large)} while running at $80.0\text{--}81.4\,\text{Hz}$ ($1.65\times$ faster than \texttt{ResNet-L} and $4.8\times$ faster than a $5\times$ \texttt{Deep Ensemble}).}
+  \caption{\textbf{Closed-Loop MuJoCo \texttt{MPPI ($B=512 \times H=25$)} Control.} Zero-sync Triton \texttt{NeuralAMR} and concurrent $4$-patch \texttt{Tree-AMR} improve \texttt{HalfCheetah-v5} return by $+56\%$ over uniform \texttt{ResNetMLP (Large)} while running at $80.0\text{--}81.4\,\text{Hz}$ ($1.65\times$ faster than \texttt{ResNet-L} and $4.8\times$ faster than a $5\times$ \texttt{Deep Ensemble}).}
   \label{fig:mujoco}
   \vspace{-0.25cm}
 \end{figure}
 
 \paragraph{Real-Time MuJoCo World-Model Control.}
-Finally, we train $23\text{D} \to 18\text{D}$ \texttt{HalfCheetah-v5} and $14\text{D} \to 12\text{D}$ \texttt{Hopper-v5} dynamics models \cite{todorov2012mujoco} under a $15{,}000$-step environment budget ($8\text{K}$ uniform $+ 7\text{K}$ active) and plan online using $12{,}800$ rollouts ($B=512, H=25$) per control step in \texttt{MPPI} \cite{williams2017information} (Table~\ref{tab:mujoco}, Figure~\ref{fig:mujoco}). Because our 2D multi-patch Triton kernel executes all $M = 4$ sibling patches concurrently across GPU streaming multiprocessors, $4$-patch \texttt{Tree-AMR} runs at $\mathbf{81.4\,\text{Hz}}$ on \texttt{HalfCheetah-v5} (and $\mathbf{60.4\,\text{Hz}}$ on \texttt{Hopper-v5})---$\mathbf{1.65\times}$ faster than dense \texttt{ResNetMLP (Large)} ($49.4\,\text{Hz}$) and $\mathbf{4.76\times}$ faster than the $5\times$ \texttt{Deep Ensemble} ($17.1\,\text{Hz}$)---while boosting return by $\mathbf{+56\%}$ over uniform \texttt{ResNet-L} ($460.6 \pm 41.0$ vs.\ $296.0 \pm 119.7$) and outperforming \texttt{ResNet-L} trained on $5\times$ Ensemble data ($417.4$).
+We train $23\text{D} \to 18\text{D}$ \texttt{HalfCheetah-v5} and $14\text{D} \to 12\text{D}$ \texttt{Hopper-v5} dynamics models \cite{todorov2012mujoco} under a $15{,}000$-step environment budget ($8\text{K}$ uniform $+ 7\text{K}$ active) and plan online with $12{,}800$ rollouts ($B=512, H=25$) per control step in \texttt{MPPI} \cite{williams2017information} (Table~\ref{tab:mujoco}, Figure~\ref{fig:mujoco}). Because our 2D multi-patch Triton kernel executes all $M = 4$ sibling patches concurrently across GPU streaming multiprocessors, $4$-patch \texttt{Tree-AMR} reaches $\mathbf{81.4\,\text{Hz}}$ on \texttt{HalfCheetah-v5} (and $\mathbf{60.4\,\text{Hz}}$ on \texttt{Hopper-v5})---$\mathbf{1.65\times}$ faster than dense \texttt{ResNetMLP (Large)} ($49.4\,\text{Hz}$) and $\mathbf{4.76\times}$ faster than the $5\times$ \texttt{Deep Ensemble} ($17.1\,\text{Hz}$)---while increasing return by $\mathbf{+56\%}$ over uniform \texttt{ResNet-L} ($460.6 \pm 41.0$ vs.\ $296.0 \pm 119.7$) and outperforming \texttt{ResNet-L} trained on $5\times$ Ensemble data ($417.4$).
 
-\section{Scope Boundaries and Conclusion}
+\subsection{Dimensionality Scaling and Active Data Acquisition}
+\label{sec:exp_scaling}
+
+\paragraph{High-Dimensional Scaling vs.\ Spatial Hash Grids.}
+To measure where implicit level-set gating overtakes coordinate grids, we evaluate a curved, non-axis-aligned shock manifold embedded in ambient dimensions $D \in \{2, 3, 5, 8, 16, 24\}$ under scattered sampling (Figure~\ref{fig:sota_all}A, Appendix~\ref{app:hardware}). In dense $2\text{D}$, multilinear \texttt{Instant-NGP} \cite{muller2022instant} achieves the lowest error ($\text{MSE } 1.7\times 10^{-4}$ vs.\ $1.5\times 10^{-3}$), confirming the strength of spatial hash tables in low dimensions. As dimension grows, however, both $2^D$ \texttt{Instant-NGP} and simplicial \texttt{PermutoSDF} \cite{rosu2023permutosdf} cross over by $D = 3\text{--}5$ and degrade sharply by $D = 16\text{--}24$ ($\text{MSE } 0.448$), whereas \texttt{NeuralAMRNet} maintains $\text{MSE } 0.052$ ($\mathbf{8.6\times}$ lower error) at $3\times$ fewer FLOPs than a dense \texttt{ResNetMLP}.
+
+\begin{table}[t]
+  \centering
+  \caption{\textbf{Active Data Acquisition on $12\text{D}$ Frictional Contact ($4\text{K}$ Uniform $+ 3\text{K}$ Active Simulator Calls, $3$ Seeds).} Training an identical \texttt{ResNetMLP (Large)} on data acquired by a \emph{single} \texttt{NeuralAMR} error gate outperforms datasets acquired by $10$-pass \texttt{MC-Dropout} or a $5\times$ \texttt{Deep Ensemble}.}
+  \label{tab:active_3a}
+  \vspace{2pt}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{lcccccc}
+    \toprule
+    \textbf{Model / Acquisition Strategy} & \textbf{Contact Enrich} & \textbf{Infer FLOPs} & \textbf{1-Step All MSE} & \textbf{Stiff Contact MSE} & \textbf{Free-Flight MSE} & \textbf{20-Step Rollout $L_2$} \\
+    \midrule
+    \texttt{ResNetMLP (Large, Uniform 7K)} & $14.5\%$ & $39{,}440$ & $0.01100 \pm 0.00094$ & $0.0708$ & $0.00087$ & $1.2245 \pm 0.2395$ \\
+    \texttt{MCDropout (10-pass Active Var)} & $97.7\%$ & $20{,}160$ & $0.01191 \pm 0.00103$ & $0.0739$ & $0.00140$ & $0.7886 \pm 0.0323$ \\
+    \texttt{DeepEnsemble (5$\times$ Med, Active Var)} & $98.3\%$ & $100{,}800$ & $0.00562 \pm 0.00019$ & $0.0361$ & $\mathbf{0.00045}$ & $\mathbf{0.6993 \pm 0.0179}$ \\
+    \textbf{\texttt{NeuralAMR (Active Gate, Single)}} & $\mathbf{89.7\%}$ & $\mathbf{11{,}770}$ & $0.00767 \pm 0.00068$ & $0.0457$ & $0.00123$ & $0.8268 \pm 0.0228$ \\
+    \midrule
+    \texttt{ResNetMLP (L) + MCDropout Data} & $97.7\%$ & $39{,}440$ & $0.00585 \pm 0.00014$ & $0.0364$ & $0.00067$ & $0.7804 \pm 0.0730$ \\
+    \texttt{ResNetMLP (L) + 5$\times$ Ensemble Data} & $98.3\%$ & $39{,}440$ & $0.00585 \pm 0.00032$ & $0.0361$ & $0.00073$ & $0.7650 \pm 0.0692$ \\
+    \textbf{\texttt{ResNetMLP (L) + ActiveAMR Data}} & $\mathbf{89.7\%}$ & $39{,}440$ & $\mathbf{0.00515 \pm 0.00015}$ & $\mathbf{0.0319}$ & $0.00062$ & $0.7275 \pm 0.0681$ \\
+    \bottomrule
+  \end{tabular}}
+  \vspace{-0.2cm}
+\end{table}
+
+\paragraph{Active Data Acquisition vs.\ Ensemble Variance.}
+Table~\ref{tab:active_3a} compares our single-model error gate against $10$-pass \texttt{MC-Dropout} and a $5$-model \texttt{Deep Ensemble} on $12\text{D} \to 6\text{D}$ frictional contact under an identical $7{,}000$-call simulator budget ($4\text{K}$ uniform $+ 3\text{K}$ active). Ensemble disagreement peaks deep inside extreme, high-force penetrations, causing variance-based acquisition to allocate $\sim 98\%$ of its queries there while under-sampling the $\text{gap}(x) \approx 0$ contact-onset boundary. Because \texttt{NeuralAMR}'s gate opens across the full error collar, it samples both interior impacts ($89.7\%$) and onset transitions ($10.3\%$). Consequently, an identical \texttt{ResNetMLP (Large)} trained on \texttt{ActiveAMR} data outperforms the same architecture trained on $5\times$ Ensemble data ($0.0319$ vs.\ $0.0361$ Contact MSE), while standalone \texttt{NeuralAMR} requires $\mathbf{8.6\times}$ fewer inference FLOPs than the ensemble.
+
+\subsection{Ablation Studies}
+\label{sec:exp_ablations}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/exp08_component_ablations.png}
+  \vspace{-0.5cm}
+  \caption{\textbf{Five-Seed Component Ablations (Seeds $0\dots 4$).} \textbf{(A)} On a $12\text{D}$ shock manifold with $4\text{D}$ distractor noise, removing stop-gradient decoupling (\texttt{No detach}) increases error by $+76.7\%$, replacing the $C^2$ gate with a soft \texttt{Sigmoid} requires $2.91\times$ more FLOPs, and \texttt{Fixed-Depth} matches dynamic growth. \textbf{(B)} On $12\text{D}$ frictional contact, passive uniform sampling under-resolves contact ($3.19\times$ higher MSE), whereas omitting MIS weights biases free-flight predictions by $2.27\times$.}
+  \label{fig:ablations}
+  \vspace{-0.25cm}
+\end{figure}
+
+\begin{table}[t]
+  \centering
+  \caption{\textbf{Five-Seed Orthogonal Component Ablations (Seeds $0\dots 4$).} Capacity, optimizer, and sample budgets are held identical across all variants.}
+  \label{tab:ablations}
+  \vspace{2pt}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{lcccc|lcccc}
+    \toprule
+    \textbf{8A: $12\text{D}$ Shock $+ 4\text{D}$ Noise} & \textbf{FLOPs (Duty)} & \textbf{All MSE} & \textbf{Shock} & \textbf{Smooth} & \textbf{8B: $12\text{D}$ Contact ($4\text{K}+3\text{K}$)} & \textbf{All MSE} & \textbf{Contact} & \textbf{Free-Flight} & \textbf{20-Step Rollout} \\
+    \midrule
+    \textbf{Full \texttt{NeuralAMRNet} (Dynamic)} & $\mathbf{9{,}247}$ ($37.5\%$) & $\mathbf{0.00468 \pm .00090}$ & $0.01508$ & $0.00115$ & \textbf{Active Gate $+$ Exact MIS (Dyn)} & $\mathbf{0.01077 \pm .00143}$ & $\mathbf{0.06025}$ & $\mathbf{0.00238}$ & $0.7859 \pm .1146$ \\
+    \textbf{Fixed-Depth (\texttt{L=2}, $0$ Hooks)} & $\mathbf{9{,}357}$ ($34.8\%$) & $0.00491 \pm .00056$ & $0.01600$ & $\mathbf{0.00114}$ & \textbf{Fixed-Depth (\texttt{L=2}) Active $+$ MIS} & $0.01170 \pm .00154$ & $0.06596$ & $0.00250$ & $\mathbf{0.7780 \pm .1376}$ \\
+    Basis: Smooth \texttt{SiLU}-Only Core & $9{,}239$ ($37.5\%$) & $0.00466 \pm .00064$ & $0.01517$ & $0.00109$ & Active Gate \emph{without} MIS ($w \equiv 1$) & $0.01421 \pm .00129$ & $0.06611$ & $0.00540$ ($2.27\times$) & $0.8899 \pm .0918$ \\
+    Gate: Soft \texttt{Sigmoid} ($100\%$ Duty) & $26{,}864$ ($100\%$) & $0.00476 \pm .00090$ & $0.01503$ & $0.00127$ & Static Uniform $7\text{K}$ (Passive) & $0.03069 \pm .00270$ & $0.19227$ ($3.19\times$) & $0.00329$ & $1.0943 \pm .1527$ \\
+    Collar: Undamped ($\lambda_{\text{collar}} = 0$) & $8{,}995$ ($44.4\%$) & $0.00503 \pm .00081$ & $0.01633$ & $0.00119$ & \multicolumn{5}{l}{\footnotesize\emph{Note:} End-to-end coupled backprop (\texttt{detach\_coarse=False}) on \texttt{8A} degrades All MSE to $\mathbf{0.00827 \pm .00098}$ ($+76.7\%$, Smooth $0.00252$).} \\
+    \bottomrule
+  \end{tabular}}
+  \vspace{-0.2cm}
+\end{table}
+
+To isolate the contribution of each architectural and sampling component, Figure~\ref{fig:ablations} and Table~\ref{tab:ablations} evaluate five-seed orthogonal ablations alongside our noisy smooth null control (Table~\ref{tab:app_probes}):
+\begin{itemize}[leftmargin=1.5em,itemsep=1.5pt,topsep=2pt]
+  \item \emph{Stop-gradient decoupling:} Allowing shock gradients to backpropagate into $f_0$ (\texttt{No detach}) more than doubles smooth-bulk error and degrades overall MSE by $+76.7\%$.
+  \item \emph{Compact-support $C^2$ gating:} Replacing $\psi_{C^2}$ with a standard \texttt{Sigmoid} forces $100\%$ duty cycle ($26{,}864$ vs.\ $9{,}247$ FLOPs, $2.91\times$ higher compute) for no accuracy gain.
+  \item \emph{Fixed-Depth vs.\ dynamic growth and basis choice:} Pre-allocating two levels (\texttt{init\_levels=2}, zero hooks) matches dynamic subdivision within $5\%$ on \texttt{8A} with tighter seed variance and achieves the best $20$-step rollout on \texttt{8B} ($0.7780$). A \texttt{SiLU}-only residual core also performs comparably on smooth wavepackets, confirming that improvements stem from the decoupled level-set hierarchy rather than specialized activations. Meanwhile, on a purely smooth $8\text{D}$ target with Gaussian noise ($\sigma = 0.20$, Table~\ref{tab:app_probes}), dynamic \texttt{NeuralAMRNet} triggers $\mathbf{0}$ false splits across all seeds.
+  \item \emph{Active querying and MIS reweighting:} Passive uniform sampling starves the contact regime ($3.19\times$ higher Contact MSE), whereas active sampling \emph{without} MIS weights biases free-flight predictions by $2.27\times$.
+\end{itemize}
+
+\section{Limitations and Conclusion}
 \label{sec:conclusion}
 
-\paragraph{When Should You \emph{Not} Use \texttt{NeuralAMR}?}
-Our benchmarks highlight four clear boundaries where specialized alternatives remain stronger: (1)~on dense low-dimensional grids ($D \le 3$), spatial hash tables (\texttt{Instant-NGP}) and grid convolutions (\texttt{CNO}) exploit coordinate locality more directly; (2)~when rigid-body polytope geometry is known, analytical \texttt{LCPContactNet} solvers enforce non-penetration by construction; (3)~on GPU Tensor Cores (Appendix~\ref{app:hardware}), stream-compaction launch overhead means tiny batches ($B \le 512$) still favor single dense MLPs, with wall-clock speedups crossing over at $B \cdot W \gtrsim 5.2 \times 10^5$ against \texttt{ResNetMLP Large ($2W$)} ($1.13\text{--}3.80\times$) and $B = 32{,}768$ (or $B = 8{,}192, W = 512$) against strict same-width \texttt{ResNetMLP ($W$)} ($1.20\text{--}1.55\times$, while beating \texttt{CUDAGraph} $5\times$ Ensembles at \emph{every} batch size by $1.21\text{--}6.41\times$); and (4)~in solver-free second-order PINNs (Appendix~\ref{app:pinn}), PDE-residual gate supervision trails dense \texttt{PINN-RAR} by $\sim 2.6\%$ relative $L_2$ error in exchange for $2.5\times$ fewer FLOPs.
+\paragraph{Limitations and Applicability Scope.}
+Our evaluation identifies four regimes where specialized alternatives remain stronger: (1)~on dense low-dimensional domains ($D \le 3$), spatial hash grids (\texttt{Instant-NGP}) and grid convolutions (\texttt{CNO}) exploit coordinate locality more directly; (2)~when rigid-body polytope geometry is known, analytical \texttt{LCPContactNet} solvers enforce non-penetration by construction; (3)~on GPU Tensor Cores (Appendix~\ref{app:hardware}), stream-compaction launch overhead favors single dense MLPs at small batch sizes ($B \le 512$), with wall-clock speedups crossing over at $B \cdot W \gtrsim 5.2 \times 10^5$ against \texttt{ResNetMLP Large ($2W$)} ($1.13\text{--}3.80\times$) and $B = 32{,}768$ (or $B = 8{,}192, W = 512$) against strict same-width \texttt{ResNetMLP ($W$)} ($1.20\text{--}1.55\times$, while outperforming \texttt{CUDAGraph} $5\times$ Ensembles at \emph{every} batch size by $1.21\text{--}6.41\times$); and (4)~in solver-free second-order PINNs (Appendix~\ref{app:pinn}), PDE-residual gate supervision trails dense \texttt{PINN-RAR} by $\sim 2.6\%$ relative $L_2$ error in exchange for $2.5\times$ fewer FLOPs.
 
 \paragraph{Conclusion.}
-Replacing $2^D$ spatial grids with a decoupled, $C^2$-smooth level-set error gate lets neural networks focus both computation and active data collection onto thin high-error manifolds without losing smoothness or statistical unbiasedness---providing fast standalone models for high-dimensional control and a simple, effective boundary-layer head for modern geometric neural operators.
+Replacing $2^D$ spatial grids with a decoupled, $C^2$-smooth level-set error gate enables neural networks to concentrate both conditional computation and active data acquisition onto thin high-error manifolds while preserving second-order smoothness and statistical unbiasedness---providing fast standalone models for high-dimensional dynamics and a lightweight boundary-layer head for modern geometric neural operators.
 
 \section*{Reproducibility Statement}
-The \texttt{manifold-amr} PyTorch/Triton package (\texttt{NeuralAMRNet}, \texttt{NeuralAMRHead}, \texttt{LocalizedZoomGate}, \texttt{compute\_mis\_weights}, \texttt{ConflictMonitor}, and zero-sync Triton stream-compaction kernels), locked environment (\texttt{uv.lock}), $31$ mathematical and GPU invariant unit tests (\texttt{uv run pytest}), figure scripts, and multi-seed benchmark suites (\texttt{experiments/01\_*.py}--\texttt{08\_*.py}) are available at \coderepo. Complete mathematical proofs are given in Appendix~\ref{app:proofs}.
+The open-source \texttt{manifold-amr} PyTorch/Triton implementation (\texttt{NeuralAMRNet}, \texttt{NeuralAMRHead}, \texttt{LocalizedZoomGate}, \texttt{compute\_mis\_weights}, \texttt{ConflictMonitor}, and zero-sync Triton stream-compaction kernels), locked environment (\texttt{uv.lock}), $31$ mathematical and GPU invariant unit tests (\texttt{uv run pytest}), figure generators, and multi-seed benchmark suites (\texttt{experiments/01\_*.py}--\texttt{08\_*.py}) are provided in the repository linked in the abstract. Complete mathematical proofs are given in Appendix~\ref{app:proofs}.
 
 \section*{Acknowledgments and AI Assistance Disclosure}
 In accordance with machine learning conference policies on large language model and agentic tool disclosure, the author acknowledges the use of \textbf{Google Antigravity} and \textbf{Gemini} during iterative pair-programming across software engineering, architectural simplification, ablation and cloud GPU benchmark execution, figure generation, and manuscript preparation. All mathematical proofs, unit-tested code invariants, experimental protocols, and empirical claims were verified and approved by the author, who assumes full responsibility for the contents of this work.

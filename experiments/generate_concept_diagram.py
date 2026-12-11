@@ -30,16 +30,17 @@ def _add_card(
     facecolor: str,
     edgecolor: str,
     lw: float = 1.6,
-    radius: float = 0.032,
+    radius: float = 0.026,
     shadow: bool = True,
     zorder: int = 3,
 ) -> None:
+    """Draw a rounded card whose outer bounding box is exact `(x, y, w, h)` (`pad=0`)."""
     if shadow:
         sh = patches.FancyBboxPatch(
-            (x + 0.008, y - 0.010),
+            (x + 0.007, y - 0.009),
             w,
             h,
-            boxstyle=f"round,pad=0.012,rounding_size={radius}",
+            boxstyle=f"round,pad=0.0,rounding_size={radius}",
             facecolor="#0f172a",
             edgecolor="none",
             alpha=0.07,
@@ -50,7 +51,7 @@ def _add_card(
         (x, y),
         w,
         h,
-        boxstyle=f"round,pad=0.012,rounding_size={radius}",
+        boxstyle=f"round,pad=0.0,rounding_size={radius}",
         facecolor=facecolor,
         edgecolor=edgecolor,
         linewidth=lw,
@@ -64,16 +65,18 @@ def _arrow(
     p1: tuple[float, float],
     p2: tuple[float, float],
     color: str = "#334155",
-    lw: float = 1.8,
+    lw: float = 2.5,
     rad: float = 0.0,
     ls: str = "-",
+    head_len: float = 8.8,
+    head_wid: float = 5.4,
     zorder: int = 5,
 ) -> None:
     arr = patches.FancyArrowPatch(
         p1,
         p2,
         connectionstyle=f"arc3,rad={rad}",
-        arrowstyle="-|>,head_length=5.2,head_width=3.2",
+        arrowstyle=f"-|>,head_length={head_len},head_width={head_wid}",
         color=color,
         linewidth=lw,
         linestyle=ls,
@@ -94,7 +97,6 @@ def _naca0012_airfoil(n: int = 180) -> tuple[np.ndarray, np.ndarray]:
     )
     xu = np.concatenate([x[::-1], x[1:]])
     yu = np.concatenate([yt[::-1], -yt[1:]])
-    # Rotate by 6 deg angle of attack
     aoa = np.deg2rad(-7.0)
     xr = (xu - 0.35) * np.cos(aoa) - yu * np.sin(aoa)
     yr = (xu - 0.35) * np.sin(aoa) + yu * np.cos(aoa)
@@ -105,22 +107,22 @@ def generate_diagram(out_path: Path | None = None, pdf_path: Path | None = None)
     plt.rcParams["font.sans-serif"] = "DejaVu Sans"
     plt.rcParams["mathtext.fontset"] = "dejavusans"
 
-    fig = plt.figure(figsize=(17.2, 5.45), dpi=220)
+    fig = plt.figure(figsize=(17.2, 5.50), dpi=220)
     fig.patch.set_facecolor("#ffffff")
 
     outer = gridspec.GridSpec(
         1,
         3,
         figure=fig,
-        width_ratios=[1.02, 1.24, 1.04],
-        wspace=0.16,
+        width_ratios=[1.01, 1.27, 1.03],
+        wspace=0.155,
         left=0.035,
         right=0.985,
         top=0.875,
         bottom=0.095,
     )
 
-    # Top subtle suptitle banner
+    # Top suptitle banner
     fig.text(
         0.51,
         0.955,
@@ -140,34 +142,48 @@ def generate_diagram(out_path: Path | None = None, pdf_path: Path | None = None)
     gy = np.linspace(-1.0, 1.0, 320)
     xx, yy = np.meshgrid(gx, gy)
 
-    # Smooth low-frequency bulk field (uniform cool slate/blue palette on both sides of the shock
-    # so warm amber/red colors belong exclusively to active refinement collars Omega_1 and Omega_2)
+    # Clean, calm smooth-bulk background (no contour lines!) so ONLY the learned
+    # error-gate collars Omega_1 and Omega_2 appear as level-set boundaries.
     phi = yy - (0.34 * (xx ** 2) + 0.44 * xx - 0.14)
     core_env = np.exp(-((xx - 0.22) ** 2) / 0.20)
-    smooth_bulk = 0.55 * np.sin(2.1 * xx - 1.3 * yy) + 0.35 * np.cos(1.6 * xx + 1.7 * yy)
-
+    gentle_bg = 0.5 * (yy + 1.0) + 0.18 * (1.0 - xx)
     cmap_bulk = LinearSegmentedColormap.from_list(
-        "amr_cool_bulk", ["#e0f2fe", "#eff6ff", "#f8fafc", "#eef2ff"], N=256
+        "amr_clean_bulk", ["#eff6ff", "#f8fafc", "#e0f2fe"], N=256
     )
-    ax_a.contourf(xx, yy, smooth_bulk, levels=20, cmap=cmap_bulk, alpha=0.95, zorder=1)
-    ax_a.contour(xx, yy, smooth_bulk, levels=8, colors=["#93c5fd"], linewidths=0.6, alpha=0.45, zorder=1)
+    ax_a.imshow(
+        gentle_bg,
+        extent=(-1.0, 1.0, -1.0, 1.0),
+        origin="lower",
+        cmap=cmap_bulk,
+        aspect="auto",
+        alpha=0.92,
+        zorder=1,
+    )
 
-    # Overlay faint 2^D background grid lines to contrast coordinate trees vs curved manifold
+    # Subtle Cartesian reference grid contrasting rigid 2^D coordinate cells vs curved O(D) manifold
     for gl in np.linspace(-0.75, 0.75, 7):
-        ax_a.axhline(gl, color="#94a3b8", lw=0.45, alpha=0.25, zorder=1)
-        ax_a.axvline(gl, color="#94a3b8", lw=0.45, alpha=0.25, zorder=1)
+        ax_a.axhline(gl, color="#94a3b8", lw=0.55, alpha=0.22, zorder=1)
+        ax_a.axvline(gl, color="#94a3b8", lw=0.55, alpha=0.22, zorder=1)
 
-    # Level-1 and Level-2 Gate Contours (warm amber -> deep red strictly inside active collars)
+    # Level-1 and Level-2 Gate Collars (warm amber -> deep red strictly inside active collars)
     d1_score = np.exp(-(phi ** 2) / 0.055) * (0.65 + 0.35 * core_env)
     d2_score = np.exp(-(phi ** 2) / 0.011) * core_env
-    ax_a.contourf(xx, yy, d1_score, levels=[0.36, 2.0], colors=["#fed7aa"], alpha=0.72, zorder=2)
-    ax_a.contour(xx, yy, d1_score, levels=[0.36], colors=["#ea580c"], linewidths=1.8, linestyles="-", zorder=3)
-    ax_a.contourf(xx, yy, d2_score, levels=[0.46, 2.0], colors=["#fca5a5"], alpha=0.78, zorder=3)
-    ax_a.contour(xx, yy, d2_score, levels=[0.46], colors=["#b91c1c"], linewidths=2.0, linestyles="-", zorder=4)
+    ax_a.contourf(xx, yy, d1_score, levels=[0.36, 2.0], colors=["#fed7aa"], alpha=0.78, zorder=2)
+    ax_a.contour(xx, yy, d1_score, levels=[0.36], colors=["#ea580c"], linewidths=1.9, linestyles="-", zorder=3)
+    ax_a.contourf(xx, yy, d2_score, levels=[0.46, 2.0], colors=["#fca5a5"], alpha=0.84, zorder=3)
+    ax_a.contour(xx, yy, d2_score, levels=[0.46], colors=["#b91c1c"], linewidths=2.1, linestyles="-", zorder=4)
 
     xc = np.linspace(-1.0, 1.0, 250)
     yc = 0.34 * (xc ** 2) + 0.44 * xc - 0.14
-    ax_a.plot(xc, yc, color="#7f1d1d", lw=2.2, ls="--", zorder=5)
+    ax_a.plot(
+        xc,
+        yc,
+        color="#7f1d1d",
+        lw=2.3,
+        ls="--",
+        zorder=5,
+        label="Shock / Contact Manifold",
+    )
 
     # Scatter sample points: sparse uniform bulk + dense MIS active queries inside Omega_1
     rng = np.random.default_rng(19)
@@ -175,11 +191,11 @@ def generate_diagram(out_path: Path | None = None, pdf_path: Path | None = None)
     ax_a.scatter(
         unif_xy[:, 0],
         unif_xy[:, 1],
-        s=18,
+        s=22,
         color="#475569",
-        alpha=0.65,
+        alpha=0.72,
         edgecolors="white",
-        linewidths=0.4,
+        linewidths=0.45,
         zorder=6,
         label="Phase-1 Uniform ($w_{\\mathrm{MIS}}$ anchor)",
     )
@@ -189,7 +205,7 @@ def generate_diagram(out_path: Path | None = None, pdf_path: Path | None = None)
     ax_a.scatter(
         act_x[keep],
         act_y[keep],
-        s=28,
+        s=34,
         marker="*",
         color="#dc2626",
         edgecolors="#7f1d1d",
@@ -200,35 +216,45 @@ def generate_diagram(out_path: Path | None = None, pdf_path: Path | None = None)
 
     ax_a.text(
         -0.93,
-        0.86,
+        0.88,
         "Smooth Bulk (~88%)\n$g_1(x) = 0 \\rightarrow$ Early Exit ($1\\times$ FLOPs)",
         fontsize=8.2,
         fontweight="bold",
         color="#1e3a8a",
         va="top",
-        bbox=dict(boxstyle="round,pad=0.35", facecolor="#ffffff", edgecolor="#93c5fd", alpha=0.94),
+        bbox=dict(boxstyle="round,pad=0.35", facecolor="#ffffff", edgecolor="#93c5fd", alpha=0.96),
         zorder=8,
     )
     ax_a.annotate(
         "Level-1 Collar $\\Omega_1$\n($g_1 > 0$, $\\omega_1 = 2.2$)",
-        xy=(-0.52, -0.30),
-        xytext=(-0.92, 0.24),
+        xy=(-0.50, -0.28),
+        xytext=(-0.93, 0.25),
         fontsize=8.0,
         fontweight="bold",
         color="#9a3412",
-        arrowprops=dict(arrowstyle="->", color="#ea580c", lw=1.5),
-        bbox=dict(boxstyle="round,pad=0.3", facecolor="#fff7ed", edgecolor="#fdba74", alpha=0.95),
+        arrowprops=dict(
+            arrowstyle="-|>,head_length=0.75,head_width=0.42",
+            connectionstyle="arc3,rad=0.10",
+            color="#ea580c",
+            lw=1.8,
+        ),
+        bbox=dict(boxstyle="round,pad=0.3", facecolor="#fff7ed", edgecolor="#fdba74", alpha=0.96),
         zorder=8,
     )
     ax_a.annotate(
         "Level-2 Shock Core $\\Omega_2$\n($g_1 g_2 > 0$, $\\omega_2 = 4.84$)",
-        xy=(0.28, 0.01),
-        xytext=(0.04, -0.56),
+        xy=(0.25, -0.02),
+        xytext=(-0.08, -0.54),
         fontsize=8.0,
         fontweight="bold",
         color="#991b1b",
-        arrowprops=dict(arrowstyle="->", color="#b91c1c", lw=1.5),
-        bbox=dict(boxstyle="round,pad=0.3", facecolor="#fef2f2", edgecolor="#fca5a5", alpha=0.95),
+        arrowprops=dict(
+            arrowstyle="-|>,head_length=0.75,head_width=0.42",
+            connectionstyle="arc3,rad=-0.10",
+            color="#b91c1c",
+            lw=1.8,
+        ),
+        bbox=dict(boxstyle="round,pad=0.3", facecolor="#fef2f2", edgecolor="#fca5a5", alpha=0.96),
         zorder=8,
     )
 
@@ -241,7 +267,7 @@ def generate_diagram(out_path: Path | None = None, pdf_path: Path | None = None)
         sp.set_edgecolor("#cbd5e1")
     ax_a.set_xlabel("Ambient State / Coordinate Space $\\mathbb{R}^D$ ($O(D)$ vs. $2^D$ Octrees)", fontsize=8.8, color="#1e293b")
     ax_a.set_title("A. Level-Set Manifold Zoom & MIS Active Collocation", fontsize=10.6, fontweight="bold", color="#0f172a", pad=8)
-    ax_a.legend(loc="lower right", fontsize=7.5, framealpha=0.94, edgecolor="#cbd5e1")
+    ax_a.legend(loc="lower right", fontsize=7.15, framealpha=0.95, edgecolor="#cbd5e1")
 
     # =========================================================================
     # PANEL B: Architecture Schematic + Embedded C^2 Quintic Gate Curve
@@ -253,58 +279,79 @@ def generate_diagram(out_path: Path | None = None, pdf_path: Path | None = None)
     ax_b.set_title("B. Decoupled Multi-Scale Hierarchy & 3-Line Operator Head", fontsize=10.6, fontweight="bold", color="#0f172a", pad=8)
 
     # Outer subtle panel border
-    _add_card(ax_b, 0.01, 0.01, 0.98, 0.97, facecolor="#f8fafc", edgecolor="#e2e8f0", lw=1.1, radius=0.025, shadow=False, zorder=1)
+    _add_card(ax_b, 0.008, 0.012, 0.984, 0.972, facecolor="#f8fafc", edgecolor="#e2e8f0", lw=1.1, radius=0.025, shadow=False, zorder=1)
 
-    # Input pill
-    _add_card(ax_b, 0.028, 0.72, 0.108, 0.17, facecolor="#f1f5f9", edgecolor="#64748b", lw=1.5, radius=0.025)
-    ax_b.text(0.082, 0.825, "Input $x$", ha="center", va="center", fontsize=8.4, fontweight="bold", color="#0f172a", zorder=6)
-    ax_b.text(0.082, 0.760, "$x \\in \\mathbb{R}^D$", ha="center", va="center", fontsize=7.5, color="#475569", zorder=6)
+    # 1. Input x card (exact x: 0.024..0.134, y: 0.750..0.910)
+    _add_card(ax_b, 0.024, 0.750, 0.110, 0.160, facecolor="#f1f5f9", edgecolor="#475569", lw=1.6, radius=0.022)
+    ax_b.text(0.079, 0.855, "Input $x$", ha="center", va="center", fontsize=8.5, fontweight="bold", color="#0f172a", zorder=6)
+    ax_b.text(0.079, 0.792, "$x \\in \\mathbb{R}^D$", ha="center", va="center", fontsize=7.6, color="#475569", zorder=6)
 
-    # Coarse Trunk / Operator Backbone card
-    _add_card(ax_b, 0.182, 0.71, 0.590, 0.19, facecolor="#ecfdf5", edgecolor="#059669", lw=1.7)
+    # Bold arrow: Input x -> Coarse Trunk
+    _arrow(ax_b, (0.138, 0.830), (0.194, 0.830), color="#059669", lw=2.6)
+
+    # 2. Coarse Trunk / Operator Backbone card (exact x: 0.198..0.734, y: 0.742..0.918)
+    _add_card(ax_b, 0.198, 0.742, 0.536, 0.176, facecolor="#ecfdf5", edgecolor="#059669", lw=1.8, radius=0.025)
     ax_b.text(
-        0.477,
-        0.842,
-        "Coarse Trunk $f_0(x)$  or  SOTA Backbone (Transolver-3)",
+        0.466,
+        0.862,
+        "Coarse Trunk $f_0(x)$  or  Backbone (Transolver-3)",
         ha="center",
         va="center",
-        fontsize=8.0,
+        fontsize=7.75,
         fontweight="bold",
         color="#065f46",
         zorder=6,
     )
     ax_b.text(
-        0.477,
-        0.762,
-        "Low-frequency smooth prediction $\\hat{y}_0(x)$ + latent features $h_0(x)$",
+        0.466,
+        0.788,
+        "Smooth bulk prediction $\\hat{y}_0(x)$ + latent features $h_0(x)$",
         ha="center",
         va="center",
-        fontsize=7.2,
+        fontsize=7.25,
         color="#047857",
         zorder=6,
     )
-    _arrow(ax_b, (0.148, 0.805), (0.174, 0.805), color="#059669")
 
-    # Stop-gradient badge
-    _add_card(ax_b, 0.305, 0.555, 0.21, 0.085, facecolor="#fffbeb", edgecolor="#d97706", lw=1.4, radius=0.02, shadow=False)
+    # Bold arrow: Coarse Trunk -> (+) sum node
+    _arrow(ax_b, (0.738, 0.830), (0.798, 0.830), color="#059669", lw=2.6)
+    ax_b.text(0.766, 0.874, "$\\hat{y}_0(x)$", ha="center", va="center", fontsize=7.5, fontweight="bold", color="#065f46", zorder=7)
+
+    # 3. Output Sum Circle (+, aspect-corrected true circle) & Final Prediction Badge
+    sum_c = patches.Ellipse((0.830, 0.830), width=0.052, height=0.076, facecolor="#f5f3ff", edgecolor="#7c3aed", lw=2.0, zorder=6)
+    ax_b.add_patch(sum_c)
+    ax_b.text(0.830, 0.830, "$+$", ha="center", va="center", fontsize=12.0, fontweight="bold", color="#6d28d9", zorder=7)
+
+    _arrow(ax_b, (0.860, 0.830), (0.914, 0.830), color="#7c3aed", lw=2.6)
+    _add_card(ax_b, 0.918, 0.780, 0.058, 0.100, facecolor="#f5f3ff", edgecolor="#7c3aed", lw=1.5, radius=0.018, shadow=False)
+    ax_b.text(0.947, 0.830, "$\\hat{y}_L(x)$", ha="center", va="center", fontsize=8.8, fontweight="bold", color="#4c1d95", zorder=7)
+
+    # 4. Stop-Gradient Badge (exact x: 0.353..0.583, y: 0.582..0.656)
+    _arrow(ax_b, (0.468, 0.738), (0.468, 0.660), color="#d97706", lw=2.6)
+    ax_b.text(0.506, 0.703, "$h_0(x)$", ha="left", va="center", fontsize=7.4, fontweight="bold", color="#b45309", zorder=7)
+
+    _add_card(ax_b, 0.353, 0.582, 0.230, 0.074, facecolor="#fffbeb", edgecolor="#d97706", lw=1.6, radius=0.020, shadow=False)
     ax_b.text(
-        0.41,
-        0.597,
+        0.468,
+        0.619,
         "Stop-Grad $\\mathrm{sg}(h_0)$",
         ha="center",
         va="center",
-        fontsize=7.9,
+        fontsize=8.0,
         fontweight="bold",
         color="#b45309",
         zorder=6,
     )
-    _arrow(ax_b, (0.41, 0.70), (0.41, 0.65), color="#d97706", lw=1.6)
 
-    # Localized C^2 Zoom Gate Card (left middle)
-    _add_card(ax_b, 0.035, 0.20, 0.405, 0.30, facecolor="#eff6ff", edgecolor="#2563eb", lw=1.7)
+    # Bold branching arrows from Stop-Grad -> Gate & Refinement Core
+    _arrow(ax_b, (0.388, 0.578), (0.235, 0.494), color="#2563eb", lw=2.5, rad=0.08)
+    _arrow(ax_b, (0.548, 0.578), (0.695, 0.494), color="#dc2626", lw=2.5, rad=-0.08)
+
+    # 5. Localized C^2 Zoom Gate Card (exact x: 0.026..0.418, y: 0.172..0.488)
+    _add_card(ax_b, 0.026, 0.172, 0.392, 0.316, facecolor="#eff6ff", edgecolor="#2563eb", lw=1.8, radius=0.025)
     ax_b.text(
-        0.237,
-        0.462,
+        0.222,
+        0.452,
         "$C^2$ Quintic Error Gate $g_d$",
         ha="center",
         va="center",
@@ -314,24 +361,24 @@ def generate_diagram(out_path: Path | None = None, pdf_path: Path | None = None)
         zorder=6,
     )
     ax_b.text(
-        0.237,
-        0.405,
+        0.222,
+        0.392,
         "$\\psi_{C^2}(t) = 6t^5 - 15t^4 + 10t^3$\n$\\chi^2_{K_{\\mathrm{eff}}}$ self-supervised BCE",
         ha="center",
         va="center",
-        fontsize=7.2,
+        fontsize=7.15,
         color="#1e3a8a",
         zorder=6,
     )
 
-    # Embedded mini plot of C^2 quintic curve inside Gate card!
-    inset_g = ax_b.inset_axes((0.072, 0.225, 0.33, 0.135), zorder=7)
+    # Embedded mini plot of C^2 quintic curve inside Gate card
+    inset_g = ax_b.inset_axes((0.060, 0.196, 0.336, 0.142), zorder=7)
     zz = np.linspace(-1.0, 2.8, 200)
     tt = np.clip(2.5 / (1.0 + np.exp(-zz)) - 1.25, 0.0, 1.0)
     gg = (tt ** 3) * (10.0 - 15.0 * tt + 6.0 * (tt ** 2))
-    inset_g.axvspan(-1.0, 0.0, color="#dbeafe", alpha=0.7)
-    inset_g.plot(zz, (zz > 0).astype(float), ":", color="#dc2626", lw=1.1)
-    inset_g.plot(zz, gg, "-", color="#1d4ed8", lw=2.0)
+    inset_g.axvspan(-1.0, 0.0, color="#dbeafe", alpha=0.75)
+    inset_g.plot(zz, (zz > 0).astype(float), ":", color="#dc2626", lw=1.15)
+    inset_g.plot(zz, gg, "-", color="#1d4ed8", lw=2.1)
     inset_g.text(-0.52, 0.48, "$g_d = 0$\n(Skip!)", ha="center", va="center", fontsize=6.4, fontweight="bold", color="#1e40af")
     inset_g.text(1.75, 0.42, "$C^2$ Smooth\n$g'=g''=0$", ha="center", va="center", fontsize=6.2, color="#0f172a")
     inset_g.set_xlim(-1.0, 2.8)
@@ -342,22 +389,36 @@ def generate_diagram(out_path: Path | None = None, pdf_path: Path | None = None)
     for sp in inset_g.spines.values():
         sp.set_edgecolor("#93c5fd")
 
-    # RefinementCore Card (right middle)
-    _add_card(ax_b, 0.495, 0.20, 0.470, 0.30, facecolor="#fef2f2", edgecolor="#dc2626", lw=1.7)
+    # Bold gating arrow: Gate -> Refinement Core (length 0.088!)
+    _arrow(ax_b, (0.422, 0.330), (0.506, 0.330), color="#2563eb", lw=2.6)
     ax_b.text(
-        0.730,
-        0.460,
+        0.463,
+        0.378,
+        "$g_d > 0$\ngate",
+        ha="center",
+        va="center",
+        fontsize=6.9,
+        fontweight="bold",
+        color="#1d4ed8",
+        zorder=7,
+    )
+
+    # 6. RefinementCore Card (exact x: 0.510..0.974, y: 0.172..0.488)
+    _add_card(ax_b, 0.510, 0.172, 0.464, 0.316, facecolor="#fef2f2", edgecolor="#dc2626", lw=1.8, radius=0.025)
+    ax_b.text(
+        0.742,
+        0.450,
         "Refinement Core $\\Delta f_d(x, \\mathrm{sg}(h_{d-1}))$",
         ha="center",
         va="center",
-        fontsize=8.3,
+        fontsize=8.35,
         fontweight="bold",
         color="#991b1b",
         zorder=6,
     )
     ax_b.text(
-        0.730,
-        0.372,
+        0.742,
+        0.354,
         "$\\left[\\sin(\\omega_d z_{\\mathrm{w}}) \\;\\oplus\\; \\frac{\\mathrm{SiLU}(\\omega_d z_{\\mathrm{k}})}{\\sqrt{\\omega_d}} \\;\\oplus\\; \\mathrm{SiLU}(z_{\\mathrm{c}})\\right]$\n"
         "• Zero-init readout ($0.0$ split jump)\n"
         "• Zero-sync Triton + ROI-safe CUDAGraph",
@@ -369,53 +430,43 @@ def generate_diagram(out_path: Path | None = None, pdf_path: Path | None = None)
         zorder=6,
     )
     ax_b.text(
-        0.730,
-        0.238,
+        0.742,
+        0.214,
         "Executed ONLY where $g_d(x) > 0$ (2.4%–13% duty)",
         ha="center",
         va="center",
-        fontsize=6.75,
+        fontsize=6.8,
         fontweight="bold",
         color="#b91c1c",
-        bbox=dict(boxstyle="round,pad=0.20", facecolor="#fee2e2", edgecolor="#fca5a5"),
+        bbox=dict(boxstyle="round,pad=0.22", facecolor="#fee2e2", edgecolor="#fca5a5"),
         zorder=6,
     )
 
-    # Connectors from sg(h_0) and Gate -> Core -> Output Sum
-    _arrow(ax_b, (0.34, 0.55), (0.24, 0.512), color="#2563eb", lw=1.6)
-    _arrow(ax_b, (0.48, 0.55), (0.65, 0.512), color="#dc2626", lw=1.6)
-    _arrow(ax_b, (0.452, 0.35), (0.487, 0.35), color="#2563eb", lw=1.8)
-
-    # Output sum circle & final prediction pill
-    sum_c = patches.Circle((0.845, 0.805), 0.036, facecolor="#f5f3ff", edgecolor="#7c3aed", lw=1.8, zorder=6)
-    ax_b.add_patch(sum_c)
-    ax_b.text(0.845, 0.805, "$+$", ha="center", va="center", fontsize=11.5, fontweight="bold", color="#6d28d9", zorder=7)
-    _arrow(ax_b, (0.784, 0.805), (0.806, 0.805), color="#059669", lw=1.8)
-    _arrow(ax_b, (0.845, 0.512), (0.845, 0.764), color="#dc2626", lw=1.8)
-
+    # Bold residual arrow: Refinement Core -> (+) sum circle
+    _arrow(ax_b, (0.830, 0.492), (0.830, 0.788), color="#dc2626", lw=2.7)
     ax_b.text(
-        0.942,
-        0.805,
-        "$\\hat{y}_L(x)$",
-        ha="center",
+        0.848,
+        0.635,
+        "$g_d \\cdot \\Delta f_d$",
+        ha="left",
         va="center",
-        fontsize=9.5,
+        fontsize=7.8,
         fontweight="bold",
-        color="#4c1d95",
+        color="#b91c1c",
+        bbox=dict(boxstyle="round,pad=0.18", facecolor="#fff1f2", edgecolor="#fecdd3"),
         zorder=7,
     )
-    _arrow(ax_b, (0.884, 0.805), (0.908, 0.805), color="#7c3aed", lw=1.8)
 
-    # Bottom summary pill inside Panel B
-    _add_card(ax_b, 0.03, 0.045, 0.94, 0.105, facecolor="#ffffff", edgecolor="#cbd5e1", lw=1.1, radius=0.02, shadow=False)
+    # 7. Bottom equation summary pill inside Panel B
+    _add_card(ax_b, 0.026, 0.036, 0.948, 0.098, facecolor="#ffffff", edgecolor="#cbd5e1", lw=1.2, radius=0.020, shadow=False)
     ax_b.text(
         0.50,
-        0.097,
+        0.085,
         "$\\hat{y}_L(x) = f_0(x) + \\sum_{d=1}^{L} \\left(\\prod_{k=1}^{d} g_k(x, h_{k-1})\\right) \\Delta f_d(x, h_{d-1})$"
         "   |   Fixed-Depth ($0$ hooks) or Dynamic ($\\rho_{\\mathrm{conflict}}, \\kappa$)",
         ha="center",
         va="center",
-        fontsize=7.0,
+        fontsize=7.05,
         color="#1e293b",
         zorder=6,
     )
@@ -430,7 +481,6 @@ def generate_diagram(out_path: Path | None = None, pdf_path: Path | None = None)
     xa, ya = _naca0012_airfoil(200)
     rng_af = np.random.default_rng(42)
 
-    # Generate unstructured mesh cloud: dense near surface + wake, sparser freestream
     n_free = 420
     fx = rng_af.uniform(-0.62, 0.88, n_free)
     fy = rng_af.uniform(-0.36, 0.36, n_free)
@@ -438,9 +488,7 @@ def generate_diagram(out_path: Path | None = None, pdf_path: Path | None = None)
     keep_f = dists > 0.0022
     ax_c1.scatter(fx[keep_f], fy[keep_f], s=6.5, color="#94a3b8", alpha=0.45, label="Freestream $d=0$ (97.6%)")
 
-    # Boundary-layer + leading-edge suction cliff active vertices (2.4%)
     idx_bl = rng_af.choice(len(xa), size=135, replace=True)
-    # Concentrate extra vertices near leading edge (suction cliff)
     le_idx = np.where(xa < -0.18)[0]
     idx_le = rng_af.choice(le_idx, size=75, replace=True)
     all_idx = np.concatenate([idx_bl, idx_le])
