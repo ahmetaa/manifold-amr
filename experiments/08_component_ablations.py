@@ -184,7 +184,8 @@ def _compute_uncompensated_collar_loss(
         h_parent_sub = h_curr.detach()
         g_parent_sub = cum_g_act.detach()
 
-        parent_err_ch_det = (y_parent_sub - y_target_sub) ** 2
+        parent_res_det = y_parent_sub - y_target_sub
+        parent_err_ch_det = parent_res_det ** 2
         parent_err_sq_det = parent_err_ch_det.mean(dim=-1)
         batch_parent_mse = float(parent_err_sq_det.mean().item())
         prev_ema = lvl.ema_parent_mse
@@ -196,7 +197,7 @@ def _compute_uncompensated_collar_loss(
         lvl.update_zoom_cap(cond_open)
 
         assert lvl.gate is not None
-        k_eff = effective_output_dim(parent_err_ch_det)
+        k_eff = effective_output_dim(parent_err_ch_det, residuals=parent_res_det)
         tau_eff = calibrated_tau_eff(model.tau_refine, k_eff)
         err_target = (parent_err_sq_det > (tau_eff * ref_mse)).to(z_d.dtype)
         pos_w = torch.tensor(2.0, device=z_d.device, dtype=z_d.dtype)

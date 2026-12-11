@@ -3047,6 +3047,8 @@ def plot_suite_7e_transolver3(s7e: dict[str, Any], out_png: Path) -> None:
             dx, dy = 7, -10
         elif "Amortized" in k and "Naive" in k:
             dx, dy = 7, -4
+        elif "40K" in k and "Unif" in k:
+            dx, dy = 7, 5
         elif "NeuralAMR Head" in k:
             dx, dy, ha = -8, 6, "right"
         ax2.annotate(short[i], (lat_v[i], p_rel[i]), xytext=(dx, dy), textcoords="offset points", ha=ha, fontsize=8.0)
@@ -3059,7 +3061,7 @@ def plot_suite_7e_transolver3(s7e: dict[str, Any], out_png: Path) -> None:
         ax2.annotate(
             "100% Mesh: Transolver-3\n(Stage-2 Cached Surface Query)",
             (ls, ps),
-            xytext=(8, 6),
+            xytext=(8, -22),
             textcoords="offset points",
             fontsize=8.0,
             fontweight="bold",
@@ -3068,7 +3070,7 @@ def plot_suite_7e_transolver3(s7e: dict[str, Any], out_png: Path) -> None:
         ax2.plot([ls, t3_full_rec["lat_mesh_ms"]], [ps, ps], "--", color="#e7298a", lw=1.2, alpha=0.7)
 
     all_x = lat_v + ([t3_full_rec["lat_surf_decode_ms"]] if t3_full_rec and "lat_surf_decode_ms" in t3_full_rec else [])
-    ax2.set_xlim(min(all_x) - 0.45, max(all_x) + 1.55)
+    ax2.set_xlim(min(all_x) - 0.45, max(all_x) + 2.15)
     ax2.set_ylim(min(p_rel) - 0.35, max(p_rel) + 0.45)
     ax2.set_xlabel("Airfoil Inference Latency on NVIDIA L4 (ms)")
     ax2.set_ylabel("Surface Pressure $p_{\\mathrm{wall}}$ Relative $L_2$ Error (%)")

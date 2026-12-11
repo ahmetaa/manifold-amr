@@ -26,9 +26,10 @@ from manifold_amr.conflict import (
     effective_output_dim,
 )
 from manifold_amr.gates import LocalizedZoomGate
+from manifold_amr.kernels import TRITON_AVAILABLE
 from manifold_amr.router import C2PrototypePatchRouter
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 __all__ = [
     "__version__",
@@ -47,6 +48,7 @@ __all__ = [
     "RefinementCore",
     "RefinementLevel",
     "ResNetMLP",
+    "TRITON_AVAILABLE",
     "calibrated_tau_eff",
     "compute_error_kurtosis",
     "compute_mis_weights",

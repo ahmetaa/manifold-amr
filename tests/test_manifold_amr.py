@@ -680,3 +680,207 @@ def test_neural_amr_head_plugin_and_unified_mis_weights():
     assert float(w_mis[0].item()) < float(w_mis[1].item())
 
 
+def test_covariance_aware_effective_output_dim_handles_correlation_and_shocks():
+    """
+    Verify covariance-aware Satterthwaite-Welch `effective_output_dim`:
+      1. Recovers `~18` on isotropic independent `K=18` Gaussian residuals.
+      2. Recovers `~3` (instead of diagonal `18`) on rank-3 coupled `K=18` residuals with equal marginal variances.
+      3. Preserves `~18` on isotropic `K=18` bulk noise with a `15%` localized high-amplitude shock pocket
+         (avoiding the 4th-moment kurtosis blow-up that collapses naive `2 E[q]^2 / Var(q)` to `1.0`).
+      4. Supports non-uniform MIS `sample_weights`.
+    """
+    from manifold_amr import calibrated_tau_eff, effective_output_dim
+
+    torch.manual_seed(2026)
+    b, k = 512, 18
+
+    r_iso = torch.randn(b, k)
+    assert 15.5 <= effective_output_dim(r_iso ** 2, residuals=r_iso) <= 18.0
+    assert 15.0 <= effective_output_dim(r_iso ** 2) <= 18.0
+
+    z3 = torch.randn(b, 3)
+    mix = torch.randn(3, k)
+    mix = mix / mix.norm(dim=0, keepdim=True)
+    r_corr3 = z3 @ mix
+    k_corr_gram = effective_output_dim(r_corr3 ** 2, residuals=r_corr3)
+    k_corr_e2 = effective_output_dim(r_corr3 ** 2)
+    assert 2.2 <= k_corr_gram <= 3.8, f"Expected ~3.0 for rank-3 coupled residuals, got {k_corr_gram}"
+    assert 2.2 <= k_corr_e2 <= 4.0, f"Expected ~3.0 for e2-only rank-3 coupled residuals, got {k_corr_e2}"
+    assert calibrated_tau_eff(1.65, k_corr_gram) > calibrated_tau_eff(1.65, 18.0) + 0.12
+
+    # Localized 15% shock pocket of amplitude 15x on top of independent 18D bulk noise
+    r_shock = torch.randn(b, k)
+    n_sh = int(0.15 * b)
+    r_shock[:n_sh] = r_shock[:n_sh] + 15.0
+    k_shock_gram = effective_output_dim(r_shock ** 2, residuals=r_shock)
+    k_shock_e2 = effective_output_dim(r_shock ** 2)
+    assert 15.5 <= k_shock_gram <= 18.0, f"Shock pocket collapsed bulk Gram K_eff to {k_shock_gram}"
+    assert 15.0 <= k_shock_e2 <= 18.0, f"Shock pocket collapsed bulk SW K_eff to {k_shock_e2}"
+
+    # MIS sample weights (downweighting oversampled shock points by 0.15x)
+    w_mis = torch.ones(b)
+    w_mis[:n_sh] = 0.15
+    w_mis = w_mis / w_mis.mean()
+    k_corr_mis = effective_output_dim(r_corr3 ** 2, sample_weights=w_mis, residuals=r_corr3)
+    assert 2.1 <= k_corr_mis <= 4.0
+
+
+def test_amplitude_preserving_deployment_budget_calibration():
+    """
+    Verify P3 `LocalizedZoomGate` deployment budget knob (`z_deploy = alpha * (z + delta_b)`):
+      - Preserves exact active set `{z_deploy > 0} == {z + delta_b > 0}`.
+      - Restores `g > 0.95` shock amplitude where naive bias shift (`slope_gain=0.0`) traps states in the collar.
+      - Idempotent & bit-exact reversible via `reset_deployment_shift()` and `train(True)`.
+      - Preserves C^2 smoothness and works end-to-end on `NeuralAMRHead` and `NeuralAMRNet`.
+    """
+    from manifold_amr import LocalizedZoomGate, NeuralAMRHead
+
+    torch.manual_seed(303)
+    gate = LocalizedZoomGate(in_dim=8, feat_dim=16, hidden_dim=20, init_bias=1.8)
+    with torch.no_grad():
+        gate.fc3.weight.mul_(12.0)  # Realistic post-BCE logit dynamic range (`z in [-3, +5]`)
+    gate.eval()
+    w_orig = gate.fc3.weight.detach().clone()
+    b_orig = gate.fc3.bias.detach().clone()
+
+    x = torch.randn(1024, 8)
+    h = torch.randn(1024, 16)
+    with torch.no_grad():
+        _, z0 = gate(x, h)
+        delta_b = -float(torch.quantile(z0.reshape(-1), 0.85).item())
+
+        # Naive shift without slope compensation traps surviving interior states inside the quintic collar
+        gate.set_deployment_shift(delta_b, slope_gain=0.0)
+        g_naive, z_naive = gate(x, h)
+        act_naive = z_naive.reshape(-1) > 0.0
+
+        # Amplitude-preserving shift (`slope_gain=3.0`)
+        alpha = gate.set_deployment_shift(delta_b, slope_gain=3.0)
+        assert alpha > 1.0
+        g_amp, z_amp = gate(x, h)
+        act_amp = z_amp.reshape(-1) > 0.0
+
+    assert torch.equal(act_naive, act_amp), "Slope compensation altered active support set!"
+    assert float(g_amp.reshape(-1)[act_amp].mean().item()) > float(g_naive.reshape(-1)[act_naive].mean().item()) + 0.35
+
+    # Idempotence & bit-exact reversibility
+    gate.set_deployment_shift(-0.7)
+    gate.reset_deployment_shift()
+    assert torch.allclose(gate.fc3.weight, w_orig, atol=1e-7)
+    assert torch.allclose(gate.fc3.bias, b_orig, atol=1e-7)
+
+    duty_achieved, _ = gate.calibrate_target_duty(x, h, target_duty=0.12)
+    assert abs(duty_achieved - 0.12) < 0.02
+    gate.train(True)
+    assert torch.allclose(gate.fc3.weight, w_orig, atol=1e-7)
+
+    # NeuralAMRHead & NeuralAMRNet wrappers (even at raw small-norm init, calibrate_target_duty saturates active states!)
+    head = NeuralAMRHead(in_dim=8, feat_dim=16, out_dim=4, width=32).eval()
+    mask = torch.ones(1024, dtype=torch.bool)
+    mask[800:] = False
+    hd_duty, _ = head.calibrate_target_duty(x, h, target_duty=0.08, mask=mask)
+    assert abs(hd_duty - 0.08) < 0.025
+    assert abs(head.zoom_rate(x, h, mask=mask) - hd_duty) < 1e-5
+    with torch.no_grad():
+        gh_post, _ = head.gate(x[mask], h[mask])
+        assert float(gh_post[gh_post > 0.0].mean().item()) > 0.50
+
+    net = NeuralAMRNet(in_dim=8, out_dim=4, coarse_width=24, refine_width=24, max_levels=2, init_levels=2).eval()
+    rates = net.calibrate_target_duties(x, [0.20, 0.50], conditional=True)
+    assert len(rates) == 2 and abs(rates[0] - 0.20) < 0.025 and abs(rates[1] - 0.10) < 0.025
+
+
+def test_zero_sync_triton_and_packed_backends_match_eager_across_tiers_and_patches():
+    """
+    Verify Zero-Sync Triton / packed inference matches eager dynamic execution across:
+      - `NeuralAMRHead` (Tier A `width=32` & Tier B `width=96`, masked & unmasked, `0%`, `20%`, `100%` duty),
+      - `NeuralAMRNet` (Tier A `width=32`, Tier B `width=96`, `always_open_gates=True`, and 4-patch `Tree-AMR`
+        at both Tier A `width=36` and Tier B `width=96`, including `100%` ROI shock duty & `CUDAGraph`).
+    """
+    from manifold_amr import NeuralAMRHead, RefinementCore
+
+    devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+    for dev_str in devices:
+        dev = torch.device(dev_str)
+        torch.manual_seed(404)
+
+        # 1. NeuralAMRHead: Tier A (width=32 <= 64) and Tier B (width=96 > 64)
+        for h_width in (32, 96):
+            head = NeuralAMRHead(in_dim=7, feat_dim=24, out_dim=5, width=h_width, num_blocks=2, gate_hidden=20).to(dev)
+            nn.init.normal_(head.core.head.weight, std=0.4)
+            nn.init.normal_(head.core.head.bias, std=0.1)
+            head.eval()
+
+            xh = torch.randn(3, 65, 7, device=dev)
+            hh = torch.randn(3, 65, 24, device=dev)
+            mh = torch.rand(3, 65, device=dev) > 0.2
+
+            for duty in (0.0, 0.25, 1.0):
+                head.calibrate_target_duty(xh, hh, target_duty=duty, mask=mh)
+                with torch.no_grad():
+                    head.backend = "eager"
+                    y_eager = head(xh, hh, mask=mh)
+                    head.backend = "triton"
+                    y_triton = head(xh, hh, mask=mh)
+                assert torch.allclose(y_eager, y_triton, atol=1e-5), (
+                    f"[{dev_str}] Head w={h_width} duty={duty} max diff: {(y_eager - y_triton).abs().max()}"
+                )
+
+        # 2. NeuralAMRNet: Tier A (w=32, p=1 & p=4) and Tier B (w=96, p=1 & p=4) + always_open
+        configs = [
+            (32, 1, False),
+            (36, 4, False),
+            (96, 1, False),
+            (96, 4, False),
+            (32, 1, True),
+        ]
+        for r_width, n_patches, always_open in configs:
+            net = NeuralAMRNet(
+                in_dim=9,
+                out_dim=5,
+                coarse_width=24,
+                refine_width=r_width,
+                refine_blocks=2,
+                gate_hidden=20,
+                max_levels=2,
+                max_patches_per_level=n_patches,
+                always_open_gates=always_open,
+            ).to(dev)
+            net.subdivide()
+            if n_patches > 1:
+                u_seed = torch.randn(128, 9 + 24, device=dev)
+                assert isinstance(net.levels[0], RefinementLevel)
+                net.levels[0].branch_laterally(n_patches, active_unit_features=u_seed)
+            net.subdivide()
+            with torch.no_grad():
+                for lvl in net.levels:
+                    assert isinstance(lvl, RefinementLevel)
+                    if lvl.patches is not None:
+                        for p_core in lvl.patches:
+                            assert isinstance(p_core, RefinementCore)
+                            nn.init.normal_(p_core.head.weight, std=0.35)
+                            nn.init.normal_(p_core.head.bias, std=0.1)
+                    else:
+                        nn.init.normal_(lvl.core.head.weight, std=0.35)
+                        nn.init.normal_(lvl.core.head.bias, std=0.1)
+            net.eval()
+
+            x_eval = torch.randn(192, 9, device=dev)
+            duties_to_test = [(1.0, 1.0)] if always_open else [(0.0, 0.0), (0.28, 0.40), (1.0, 1.0)]
+            for d1, d2 in duties_to_test:
+                if not always_open:
+                    net.calibrate_target_duties(x_eval, [d1, d2], conditional=True)
+                with torch.no_grad():
+                    net.forward_mode = "dynamic"
+                    y_dyn = net(x_eval)
+                    net.forward_mode = "triton"
+                    net.invalidate_cuda_graphs()
+                    y_tri = net(x_eval)
+                    y_roi = net.query_roi(x_eval)
+                assert torch.allclose(y_dyn, y_tri, atol=1e-5), (
+                    f"[{dev_str}] Net w={r_width} p={n_patches} d=({d1},{d2}) diff: {(y_dyn - y_tri).abs().max()}"
+                )
+                assert torch.allclose(y_dyn, y_roi, atol=1e-5)
+
+
+

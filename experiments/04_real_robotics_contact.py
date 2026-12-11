@@ -1683,7 +1683,7 @@ def _plot_benchmark_4b(
     out_dir: Path,
 ) -> None:
     fig, axes = plt.subplots(2, 3, figsize=(19.5, 9.2), dpi=160)
-    use_gpu_hz = torch.cuda.is_available() and any(s["hz_gpu"] > 0 for s in hop_sum)
+    use_gpu_hz = any(s.get("hz_gpu", 0.0) > 0.0 for s in hop_sum)
 
     styles = {
         "ResNetMLP (Med, 15K Unif)": ("o", "#868e96"),

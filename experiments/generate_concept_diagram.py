@@ -360,7 +360,7 @@ def generate_diagram(out_path: Path | None = None, pdf_path: Path | None = None)
         0.372,
         "$\\left[\\sin(\\omega_d z_{\\mathrm{w}}) \\;\\oplus\\; \\frac{\\mathrm{SiLU}(\\omega_d z_{\\mathrm{k}})}{\\sqrt{\\omega_d}} \\;\\oplus\\; \\mathrm{SiLU}(z_{\\mathrm{c}})\\right]$\n"
         "• Zero-init readout ($0.0$ split jump)\n"
-        "• Tikhonov collar + ROI-safe CUDAGraph",
+        "• Zero-sync Triton + ROI-safe CUDAGraph",
         ha="center",
         va="center",
         fontsize=7.1,
@@ -371,7 +371,7 @@ def generate_diagram(out_path: Path | None = None, pdf_path: Path | None = None)
     ax_b.text(
         0.730,
         0.238,
-        "Executed ONLY where $g_d(x) > 0$ (2.7%–13% duty)",
+        "Executed ONLY where $g_d(x) > 0$ (2.4%–13% duty)",
         ha="center",
         va="center",
         fontsize=6.75,
@@ -421,11 +421,11 @@ def generate_diagram(out_path: Path | None = None, pdf_path: Path | None = None)
     )
 
     # =========================================================================
-    # PANEL C: Empirical Payoff — Airfoil Boundary-Layer Zoom & 67 Hz Control
+    # PANEL C: Empirical Payoff — Airfoil Boundary-Layer Zoom & 81 Hz Control
     # =========================================================================
     sub_c = gridspec.GridSpecFromSubplotSpec(2, 1, subplot_spec=outer[2], height_ratios=[1.12, 0.92], hspace=0.34)
 
-    # Top C1: AirfRANS Airfoil Unstructured Boundary-Layer Zoom (2.7% duty cycle)
+    # Top C1: AirfRANS Airfoil Unstructured Boundary-Layer Zoom (2.4% duty cycle)
     ax_c1 = fig.add_subplot(sub_c[0])
     xa, ya = _naca0012_airfoil(200)
     rng_af = np.random.default_rng(42)
@@ -436,9 +436,9 @@ def generate_diagram(out_path: Path | None = None, pdf_path: Path | None = None)
     fy = rng_af.uniform(-0.36, 0.36, n_free)
     dists = np.min((fx[:, None] - xa[None, :]) ** 2 + (fy[:, None] - ya[None, :]) ** 2, axis=1)
     keep_f = dists > 0.0022
-    ax_c1.scatter(fx[keep_f], fy[keep_f], s=6.5, color="#94a3b8", alpha=0.45, label="Freestream $d=0$ (97.3%)")
+    ax_c1.scatter(fx[keep_f], fy[keep_f], s=6.5, color="#94a3b8", alpha=0.45, label="Freestream $d=0$ (97.6%)")
 
-    # Boundary-layer + leading-edge suction cliff active vertices (2.7%)
+    # Boundary-layer + leading-edge suction cliff active vertices (2.4%)
     idx_bl = rng_af.choice(len(xa), size=135, replace=True)
     # Concentrate extra vertices near leading edge (suction cliff)
     le_idx = np.where(xa < -0.18)[0]
@@ -450,13 +450,13 @@ def generate_diagram(out_path: Path | None = None, pdf_path: Path | None = None)
     offset = np.abs(rng_af.normal(0.012, 0.014, size=len(all_idx)))
     bx = xa[all_idx] + (normals_x / n_len) * offset
     by = ya[all_idx] + (normals_y / n_len) * offset
-    ax_c1.scatter(bx, by, s=14, color="#dc2626", alpha=0.88, zorder=4, label="ActiveAMR Head (2.7% zoom)")
+    ax_c1.scatter(bx, by, s=14, color="#dc2626", alpha=0.88, zorder=4, label="ActiveAMR Head (2.4% zoom)")
 
     ax_c1.fill(xa, ya, facecolor="#1e293b", edgecolor="#0f172a", lw=1.4, zorder=5)
     ax_c1.text(
         0.85,
         0.31,
-        "Transolver-3 + NeuralAMRHead\n• $-23.1\\%$ Near-Wall MSE\n• $-31.3\\%$ Suction-Cliff MSE\n• $10.18\\%$ $p_{\\mathrm{wall}}$ Rel $L_2$",
+        "Transolver-3 + NeuralAMRHead\n• $-22.1\\%$ Near-Wall MSE\n• $-30.1\\%$ Suction-Cliff MSE\n• $10.27\\%$ $p_{\\mathrm{wall}}$ Rel $L_2$",
         ha="right",
         va="top",
         fontsize=7.35,
@@ -476,9 +476,9 @@ def generate_diagram(out_path: Path | None = None, pdf_path: Path | None = None)
 
     # Bottom C2: High-D Robotics Active Contact & Real-Time MPPI Control Comparison
     ax_c2 = fig.add_subplot(sub_c[1])
-    methods = ["ResNet-L\n(Uniform)", "ResNet-L\n(+Ens Data)", "5× Deep\nEnsemble", "NeuralAMR\n(Active+MIS)"]
-    returns = [265.8, 392.1, 553.2, 537.9]
-    hz_vals = [53.6, 53.4, 17.9, 47.8]
+    methods = ["ResNet-L\n(Uniform)", "ResNet-L\n(+Ens Data)", "5× Deep\nEnsemble", "Tree-AMR\n(Active+MIS)"]
+    returns = [296.0, 417.4, 553.7, 460.6]
+    hz_vals = [49.4, 46.2, 17.1, 81.4]
     bar_cols = ["#94a3b8", "#60a5fa", "#fb923c", "#dc2626"]
 
     x_pos = np.arange(len(methods))
@@ -486,20 +486,20 @@ def generate_diagram(out_path: Path | None = None, pdf_path: Path | None = None)
     ax_c2.set_xticks(x_pos)
     ax_c2.set_xticklabels(methods, fontsize=7.6, color="#1e293b")
     ax_c2.set_ylabel("MPPI Return", fontsize=8.2, color="#1e293b")
-    ax_c2.set_ylim(0, 695)
+    ax_c2.set_ylim(0, 710)
     ax_c2.tick_params(axis="y", labelsize=7.5, colors="#475569")
     ax_c2.grid(True, axis="y", alpha=0.28)
     for sp in ax_c2.spines.values():
         sp.set_edgecolor("#cbd5e1")
     for idx_b, (b, ret, hz) in enumerate(zip(bars, returns, hz_vals)):
-        lbl = f"{ret:.0f}\n({hz:.0f} Hz)" if idx_b >= 2 else f"{ret:.0f}"
+        lbl = f"{ret:.0f}\n({hz:.0f} Hz)"
         ax_c2.text(
             b.get_x() + b.get_width() / 2.0,
-            ret + 16,
+            ret + 14,
             lbl,
             ha="center",
             va="bottom",
-            fontsize=7.1,
+            fontsize=6.9,
             fontweight="bold" if idx_b == 3 else "normal",
             color="#991b1b" if idx_b == 3 else "#334155",
         )

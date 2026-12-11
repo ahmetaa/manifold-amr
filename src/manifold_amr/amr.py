@@ -53,6 +53,15 @@ from manifold_amr.conflict import (
     effective_output_dim,
 )
 from manifold_amr.gates import LocalizedZoomGate
+from manifold_amr.kernels import (
+    TRITON_AVAILABLE,
+    AMRInferenceWorkspace,
+    AMRWorkspaceBuffers,
+    FastLevelCache,
+    build_fast_level_cache,
+    triton_head_forward,
+    triton_levels_forward,
+)
 from manifold_amr.router import C2PrototypePatchRouter
 
 
@@ -252,13 +261,19 @@ class NeuralAMRHead(nn.Module):
         tau_refine: float = 1.65,
         lam_collar: float = 0.10,
         gate_init_bias: float = 0.5,
+        backend: str = "auto",
     ):
         super().__init__()
+        if backend not in ("auto", "triton", "eager"):
+            raise ValueError(f"Unsupported backend={backend!r}; expected 'auto', 'triton', or 'eager'.")
         self.in_dim = in_dim
         self.feat_dim = feat_dim
         self.out_dim = out_dim
         self.tau_refine = tau_refine
         self.lam_collar = lam_collar
+        self.backend = backend
+        self._fast_cache: FastLevelCache | None = None
+        self._workspace = AMRInferenceWorkspace()
 
         self.gate = LocalizedZoomGate(
             in_dim=in_dim,
@@ -277,6 +292,74 @@ class NeuralAMRHead(nn.Module):
         self.register_buffer("_ema_parent_mse_buf", torch.tensor(0.0, dtype=torch.float32))
         self.register_buffer("_has_ema_buf", torch.tensor(False, dtype=torch.bool))
 
+    def invalidate_fast_cache(self) -> None:
+        self._fast_cache = None
+
+    def prepare_fast_inference(self) -> FastLevelCache | None:
+        self._fast_cache = build_fast_level_cache(self.gate, [self.core], router=None)
+        return self._fast_cache
+
+    def train(self, mode: bool = True) -> NeuralAMRHead:
+        self._fast_cache = None
+        super().train(mode)
+        return self
+
+    def _apply(self, fn: Any, recurse: bool = True) -> NeuralAMRHead:
+        self._fast_cache = None
+        super()._apply(fn, recurse=recurse)
+        return self
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        local_metadata: dict[str, Any],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        self._fast_cache = None
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+
+    @torch.no_grad()
+    def set_deployment_shift(
+        self,
+        delta_b: float,
+        slope_gain: float = 3.0,
+        max_alpha: float | None = None,
+    ) -> float:
+        self._fast_cache = None
+        return self.gate.set_deployment_shift(delta_b, slope_gain=slope_gain, max_alpha=max_alpha)
+
+    @torch.no_grad()
+    def reset_deployment_shift(self) -> None:
+        self._fast_cache = None
+        self.gate.reset_deployment_shift()
+
+    @torch.no_grad()
+    def calibrate_target_duty(
+        self,
+        x_cal: torch.Tensor,
+        h_backbone: torch.Tensor,
+        target_duty: float = 0.10,
+        mask: torch.Tensor | None = None,
+        slope_gain: float = 3.0,
+        max_alpha: float | None = None,
+    ) -> tuple[float, float]:
+        self._fast_cache = None
+        xf = x_cal.reshape(-1, self.in_dim)
+        hf = h_backbone.reshape(-1, self.feat_dim)
+        if mask is not None:
+            vm = mask.reshape(-1).bool()
+            xf = xf[vm]
+            hf = hf[vm]
+        return self.gate.calibrate_target_duty(
+            xf, hf, target_duty=target_duty, slope_gain=slope_gain, max_alpha=max_alpha
+        )
+
     def forward(
         self,
         x: torch.Tensor,
@@ -290,6 +373,27 @@ class NeuralAMRHead(nn.Module):
         n_tot = xf.size(0)
         if n_tot == 0:
             return torch.empty(*lead_shape, self.out_dim, dtype=x.dtype, device=x.device)
+
+        if (
+            not self.training
+            and not torch.is_grad_enabled()
+            and self.backend != "eager"
+            and len(self.gate._forward_hooks) == 0
+            and (self.backend == "triton" or (TRITON_AVAILABLE and xf.is_cuda))
+        ):
+            w_ref = self.core.proj_h.weight
+            cache = self._fast_cache
+            if cache is None or cache.device != w_ref.device or cache.dtype != w_ref.dtype:
+                cache = self.prepare_fast_inference()
+            if (
+                cache is not None
+                and xf.dtype == cache.dtype
+                and hf.dtype == cache.dtype
+                and not (torch.is_autocast_enabled() and cache.dtype == torch.float32)
+            ):
+                mf = mask.reshape(-1).bool() if mask is not None else None
+                corr_fast, _ = triton_head_forward(xf, hf, cache, self._workspace, mask_flat=mf)
+                return corr_fast.reshape(*lead_shape, self.out_dim)
 
         g1, _ = self.gate(xf, hf)
         if not self.training:
@@ -336,7 +440,8 @@ class NeuralAMRHead(nn.Module):
             zero = xf.sum() * 0.0
             return zero, y_backbone
 
-        err_ch = (yp - yt) ** 2
+        res_parent = yp - yt
+        err_ch = res_parent ** 2
         err_sq = err_ch.mean(dim=-1)
         if sw is not None:
             batch_mse = float(((sw * err_sq).sum() / (sw.sum() + 1e-8)).item())
@@ -353,7 +458,7 @@ class NeuralAMRHead(nn.Module):
         ref_mse = float(self._ema_parent_mse_buf.item()) if bool(self._has_ema_buf.item()) else batch_mse
 
         g1, z1 = self.gate(xf, hf)
-        k_eff = effective_output_dim(err_ch, sample_weights=sw)
+        k_eff = effective_output_dim(err_ch, sample_weights=sw, residuals=res_parent)
         tau_eff = calibrated_tau_eff(self.tau_refine, k_eff)
         err_target = (err_sq > (tau_eff * ref_mse)).to(z1.dtype)
         pos_w = torch.tensor(2.0, device=z1.device, dtype=z1.dtype)
@@ -362,7 +467,7 @@ class NeuralAMRHead(nn.Module):
 
         collar_m = (z1.detach().squeeze(-1) > -1.2) & valid_m
         dy = self.core(xf, hf)[0]
-        res = yt - yp
+        res = -res_parent
         g_det = g1.detach()
         open_f = (g_det > 0.0).to(dy.dtype)
         fit_sq = (open_f * ((g_det * dy - res) ** 2)).mean(dim=-1)
@@ -641,9 +746,9 @@ class NeuralAMRNet(nn.Module):
         super().__init__()
         if gate_mode not in ("error_indicator", "cost_penalized"):
             raise ValueError(f"Unsupported gate_mode={gate_mode!r}; expected 'error_indicator' or 'cost_penalized'.")
-        if forward_mode not in ("auto", "dynamic", "masked_dense", "static_topk"):
+        if forward_mode not in ("auto", "triton", "dynamic", "masked_dense", "static_topk"):
             raise ValueError(
-                f"Unsupported forward_mode={forward_mode!r}; expected 'auto', 'dynamic', 'masked_dense', or 'static_topk'."
+                f"Unsupported forward_mode={forward_mode!r}; expected 'auto', 'triton', 'dynamic', 'masked_dense', or 'static_topk'."
             )
         if init_levels < 0 or init_levels > max_levels:
             raise ValueError(f"Expected 0 <= init_levels <= max_levels ({max_levels}), got init_levels={init_levels}.")
@@ -669,7 +774,11 @@ class NeuralAMRNet(nn.Module):
         self.gate_mode = gate_mode
         self.forward_mode = forward_mode
         self.cuda_graph_eval = cuda_graph_eval
-        self._cuda_graph_cache: dict[tuple[Any, ...], tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor]] = {}
+        self._cuda_graph_cache: dict[
+            tuple[Any, ...], tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor, AMRWorkspaceBuffers | None]
+        ] = {}
+        self._fast_level_caches: list[FastLevelCache] | None = None
+        self._workspace = AMRInferenceWorkspace()
 
         self.coarse = CoarseTrunk(in_dim, out_dim, width=coarse_width, num_blocks=coarse_blocks)
         self.levels = nn.ModuleList()
@@ -704,6 +813,77 @@ class NeuralAMRNet(nn.Module):
 
     def invalidate_cuda_graphs(self) -> None:
         self._cuda_graph_cache.clear()
+        self._fast_level_caches = None
+
+    def prepare_fast_inference(self) -> list[FastLevelCache] | None:
+        caches: list[FastLevelCache] = []
+        for lvl in self.levels:
+            assert isinstance(lvl, RefinementLevel)
+            cores = list(lvl.patches) if lvl.patches is not None else [lvl.core]
+            lc = build_fast_level_cache(
+                gate=None if lvl.always_open else lvl.gate,
+                cores=cores,
+                router=lvl.patch_router if lvl.patches is not None else None,
+            )
+            if lc is None:
+                self._fast_level_caches = None
+                return None
+            caches.append(lc)
+        self._fast_level_caches = caches
+        return caches
+
+    @torch.no_grad()
+    def reset_deployment_shifts(self) -> None:
+        """Restores unshifted training `fc3` parameters across all `LocalizedZoomGate` levels."""
+        for lvl in self.levels:
+            assert isinstance(lvl, RefinementLevel)
+            if lvl.gate is not None:
+                lvl.gate.reset_deployment_shift()
+        self.invalidate_cuda_graphs()
+
+    @torch.no_grad()
+    def calibrate_target_duties(
+        self,
+        x_cal: torch.Tensor,
+        target_duties: list[float],
+        conditional: bool = True,
+        slope_gain: float = 3.0,
+        max_alpha: float | None = None,
+    ) -> list[float]:
+        """
+        Calibrates amplitude-preserving post-hoc gate duty budgets across levels on unlabeled `x_cal`
+        (`conditional=True` specifies conditional open rates `P(g_d > 0 | g_{<d} > 0)`).
+        Returns the achieved unconditional open rates `[p_1, p_2, ...]` over `x_cal`.
+        """
+        self.reset_deployment_shifts()
+        xf = x_cal.reshape(-1, self.in_dim)
+        n_tot = xf.size(0)
+        if n_tot == 0 or len(self.levels) == 0:
+            return []
+        _, h_act = self.coarse(xf)
+        act_idx = torch.arange(n_tot, device=xf.device)
+        achieved: list[float] = []
+        for d_idx, lvl in enumerate(self.levels):
+            assert isinstance(lvl, RefinementLevel)
+            if act_idx.numel() == 0:
+                achieved.append(0.0)
+                continue
+            x_sub = xf[act_idx]
+            if lvl.gate is not None and not lvl.always_open and d_idx < len(target_duties):
+                req = float(target_duties[d_idx])
+                cond_tgt = req if conditional else min(1.0, req / max(1e-8, act_idx.numel() / float(n_tot)))
+                cond_rate, _ = lvl.gate.calibrate_target_duty(
+                    x_sub, h_act, target_duty=cond_tgt, slope_gain=slope_gain, max_alpha=max_alpha
+                )
+                lvl.set_zoom_cap(min(max(1.05 * cond_rate, 0.03), 1.0))
+            g_d, _, _ = lvl.eval_gate(x_sub, h_act)
+            open_m = g_d.squeeze(-1) > 0.0
+            act_idx = act_idx[open_m]
+            achieved.append(act_idx.numel() / float(n_tot))
+            if act_idx.numel() > 0 and d_idx < len(self.levels) - 1:
+                _, h_act, _ = lvl.eval_core(x_sub[open_m], h_act[open_m], sparse_dispatch=True)
+        self.invalidate_cuda_graphs()
+        return achieved
 
     def reset_zoom_caps(self, cap: float = 1.0) -> None:
         """Resets static top-k capacity caps across all levels (e.g., to `1.0` prior to non-stationary ROI sweeps)."""
@@ -1154,7 +1334,8 @@ class NeuralAMRNet(nn.Module):
             g_parent_sub = cum_g_act.detach()
             sw_sub = sw[active_idx] if sw is not None else None
 
-            parent_err_ch_det = (y_parent_sub.detach() - y_target_sub) ** 2
+            parent_res_det = y_parent_sub.detach() - y_target_sub
+            parent_err_ch_det = parent_res_det ** 2
             parent_err_sq_det = parent_err_ch_det.mean(dim=-1)
             if sw_sub is not None:
                 batch_parent_mse = float(((sw_sub * parent_err_sq_det).sum() / (sw_sub.sum() + 1e-8)).item())
@@ -1172,7 +1353,7 @@ class NeuralAMRNet(nn.Module):
                 lvl.update_zoom_cap(cond_open)
 
             if not lvl.always_open and lvl.gate is not None:
-                k_eff = effective_output_dim(parent_err_ch_det, sample_weights=sw_sub)
+                k_eff = effective_output_dim(parent_err_ch_det, sample_weights=sw_sub, residuals=parent_res_det)
                 tau_eff = calibrated_tau_eff(self.tau_refine, k_eff)
                 err_target = (parent_err_sq_det > (tau_eff * ref_mse)).to(z_d.dtype)
                 pos_w = torch.tensor(2.0, device=z_d.device, dtype=z_d.dtype)
@@ -1286,10 +1467,27 @@ class NeuralAMRNet(nn.Module):
         self._last_frontier_weights = None
         return stats
 
+    def _ensure_fast_caches(self, x_flat: torch.Tensor) -> list[FastLevelCache] | None:
+        if len(self.levels) == 0:
+            return None
+        if self.training or torch.is_grad_enabled():
+            return None
+        w_ref = self.coarse.in_proj.weight
+        if x_flat.dtype != w_ref.dtype or (torch.is_autocast_enabled() and w_ref.dtype == torch.float32):
+            return None
+        caches = self._fast_level_caches
+        if caches is None or len(caches) != len(self.levels) or caches[0].device != w_ref.device or caches[0].dtype != w_ref.dtype:
+            caches = self.prepare_fast_inference()
+        return caches
+
     def _resolve_forward_mode(self, x_flat: torch.Tensor, exact: bool = False) -> str:
+        if self.forward_mode == "triton":
+            return "triton" if self._ensure_fast_caches(x_flat) is not None else "dynamic"
         if exact:
             if not x_flat.is_cuda:
                 return "dynamic"
+            if TRITON_AVAILABLE and self._ensure_fast_caches(x_flat) is not None:
+                return "triton"
             max_w = max(self.coarse_width, self.refine_width)
             max_p = max((lvl.num_patches for lvl in self.levels if isinstance(lvl, RefinementLevel)), default=1)
             return "masked_dense" if x_flat.size(0) * max_w * max_p <= 262144 else "dynamic"
@@ -1297,6 +1495,8 @@ class NeuralAMRNet(nn.Module):
             return self.forward_mode
         if not x_flat.is_cuda:
             return "dynamic"
+        if TRITON_AVAILABLE and self._ensure_fast_caches(x_flat) is not None:
+            return "triton"
         max_w = max(self.coarse_width, self.refine_width)
         max_p = max((lvl.num_patches for lvl in self.levels if isinstance(lvl, RefinementLevel)), default=1)
         if x_flat.size(0) * max_w * max_p <= 65536:
@@ -1306,6 +1506,11 @@ class NeuralAMRNet(nn.Module):
     def _forward_zero_sync(self, x_flat: torch.Tensor, mode: str) -> torch.Tensor:
         batch_n = x_flat.size(0)
         y_out, h_act = self.coarse(x_flat)
+        if mode == "triton":
+            caches = self._ensure_fast_caches(x_flat)
+            assert caches is not None
+            y_triton, _ = triton_levels_forward(x_flat, y_out, h_act, caches, self._workspace)
+            return y_triton
         if mode == "masked_dense":
             cum_g = torch.ones(batch_n, 1, device=x_flat.device, dtype=x_flat.dtype)
             h_curr = h_act
@@ -1362,21 +1567,23 @@ class NeuralAMRNet(nn.Module):
                 for _ in range(3):
                     _ = self._forward_zero_sync(static_x, mode)
             cur_s.wait_stream(s)
+            kept_ws = self._workspace._buf if mode == "triton" else None
             g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(g, stream=s), torch.no_grad():
                 static_y = self._forward_zero_sync(static_x, mode)
             cur_s.wait_stream(s)
-            entry = (g, static_x, static_y)
+            entry = (g, static_x, static_y, kept_ws)
             self._cuda_graph_cache[key] = entry
-        g, static_x, static_y = entry
+        g, static_x, static_y, _ = entry
         static_x.copy_(x_flat)
         g.replay()
         return static_y.clone()
 
     def query_roi(self, x: torch.Tensor) -> torch.Tensor:
         """
-        Evaluates `x` with guaranteed 100% active-pocket fidelity (`exact=True`), preventing
-        stationary `zoom_cap` top-k truncation when querying concentrated shock/contact ROIs.
+        Evaluates `x` with guaranteed 100% active-pocket fidelity (`exact=True`). Under the default
+        Zero-Sync Triton backend, `forward(x)` and `query_roi(x)` share the exact same `CUDAGraph` path
+        with `0` dropped points at any duty cycle (`0%` to `100%`).
         """
         out = self.forward(x, return_stats=False, exact=True)
         assert isinstance(out, torch.Tensor)
@@ -1398,7 +1605,7 @@ class NeuralAMRNet(nn.Module):
 
         if not return_stats:
             mode = self._resolve_forward_mode(x_flat, exact=exact)
-            if mode in ("masked_dense", "static_topk"):
+            if mode in ("triton", "masked_dense", "static_topk"):
                 if (
                     self.cuda_graph_eval
                     and not self.training

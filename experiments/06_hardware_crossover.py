@@ -49,17 +49,10 @@ def calibrate_gate_to_open_rate(
     h_cal: torch.Tensor,
     target_rate: float,
 ) -> float:
-    """Sets `lvl.gate.fc3` bias so exact fraction `target_rate` of `x_cal` has `g_d > 0` (`logit > 0`)."""
+    """Calibrates `lvl.gate` via amplitude-preserving `z_deploy = alpha * (z + delta_b)` to open rate `target_rate`."""
     assert lvl.gate is not None
     with torch.no_grad():
-        last_linear = lvl.gate.fc3
-        last_linear.bias.zero_()
-        _, logits = lvl.gate(x_cal, h_cal)
-        q = float(torch.quantile(logits.squeeze(-1).float(), max(0.0, min(1.0, 1.0 - target_rate))).item())
-        last_linear.bias.fill_(-q)
-        g_post, _ = lvl.gate(x_cal, h_cal)
-        actual_rate = float((g_post.squeeze(-1) > 0.0).float().mean().item())
-        # Set exact tight warp-aligned zoom_cap buffer (1.05x safety margin on calibrated stationary distribution)
+        actual_rate, _ = lvl.gate.calibrate_target_duty(x_cal, h_cal, target_duty=target_rate)
         cap = min(max(1.05 * actual_rate, 0.03), 1.0)
         lvl._cached_zoom_cap = cap
         lvl._max_zoom_rate_buf.fill_(cap)
@@ -445,7 +438,7 @@ def _plot_crossover_figure(
     ax2.plot(batch_sizes, lat_amr_dyn[:, w_idx], "x:", color="#d95f02", lw=1.8, label="AMR dynamic (stream sync)")
     ax2.plot(batch_sizes, lat_amr_masked[:, w_idx], "s-.", color="#7570b3", lw=1.6, label="AMR masked_dense + Graph")
     ax2.plot(batch_sizes, lat_amr_topk[:, w_idx], "^-", color="#1b9e77", lw=2.0, label="AMR static_topk + Graph")
-    ax2.plot(batch_sizes, lat_amr_auto[:, w_idx], "*-", color="#d62728", lw=2.2, ms=9, label="AMR auto + Graph")
+    ax2.plot(batch_sizes, lat_amr_auto[:, w_idx], "*-", color="#d62728", lw=2.2, ms=9, label="AMR auto (Triton + Graph)")
     ax2.set_xscale("log")
     ax2.set_yscale("log")
     ax2.set_xlabel("Batch Size B (log scale)")

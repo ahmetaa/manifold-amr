@@ -97,21 +97,39 @@ def compute_error_kurtosis(
 def effective_output_dim(
     per_sample_sq_error: torch.Tensor,
     sample_weights: torch.Tensor | None = None,
+    residuals: torch.Tensor | None = None,
     eps: float = 1e-12,
 ) -> float:
     """
-    Participation ratio `(sum_k mse_k)^2 / sum_k mse_k^2 in [1, K]` of channel residual variances,
-    matching the effective degrees of freedom of `(1/K) sum_k r_{i,k}^2` under Gaussian residuals.
+    Covariance-aware, shock-robust Satterthwaite-Welch effective degrees of freedom `K_eff in [1, K]`
+    for multi-output channel residuals `r_i in R^K` (`e_{i,k} = r_{i,k}^2`):
+
+      1. Diagonal heterogeneity bound: `K_indep = (sum_k mu_k)^2 / sum_k mu_k^2`.
+      2. Smooth-bulk outlier filtering (`q_i <= 5 * median(q)`): prevents localized high-kurtosis
+         shock/contact pockets (`p << 1`) from blowing up 4th moments and collapsing `K_eff -> 1`.
+      3. Off-diagonal physical coupling (`K_cov`):
+         - When signed `residuals` `r_i` are provided (`K <= 64`), estimates the exact Marchenko-Pastur
+           bias-corrected bulk covariance participation ratio `(Tr Sigma)^2 / Tr(Sigma^2)` in `O(B K^2)`
+           using pure second moments (`Tr(Sigma^2)_hat = (||Sigma_hat||_F^2 - gamma (Tr Sigma_hat)^2) / (1 + gamma)`
+           with `gamma = sum_i w_tilde_i^2`).
+         - Otherwise falls back to the `O(B K)` bulk quadratic-form moment ratio `2 * E_B[q]^2 / Var_B(q)`.
     """
     raw = per_sample_sq_error.detach().float()
     if raw.dim() <= 1 or raw.size(-1) == 1:
         return 1.0
-    e2 = raw.reshape(-1, raw.size(-1))
+    k_dim = int(raw.size(-1))
+    e2 = raw.reshape(-1, k_dim)
+    n_samples = e2.size(0)
+    if n_samples < 2:
+        return 1.0
+
+    w_valid: torch.Tensor | None = None
     if sample_weights is not None:
-        w = sample_weights.detach().float().reshape(-1).to(device=e2.device)
-        w_sum = float(w.sum().item())
-        if w.numel() == e2.size(0) and w_sum > eps:
-            mean_k = ((w / w_sum).unsqueeze(-1) * e2).sum(dim=0)
+        w_cand = sample_weights.detach().float().reshape(-1).to(device=e2.device).clamp_min(0.0)
+        w_sum = float(w_cand.sum().item())
+        if w_cand.numel() == n_samples and w_sum > eps:
+            w_valid = w_cand
+            mean_k = ((w_valid / w_sum).unsqueeze(-1) * e2).sum(dim=0)
         else:
             mean_k = e2.mean(dim=0)
     else:
@@ -121,8 +139,53 @@ def effective_output_dim(
     if sum_m <= eps:
         return 1.0
     sum_m2 = float((mean_k * mean_k).sum().item())
-    k_eff = (sum_m * sum_m) / (sum_m2 + eps)
-    return min(max(k_eff, 1.0), float(e2.size(-1)))
+    k_indep = (sum_m * sum_m) / (sum_m2 + eps)
+    if n_samples < 8:
+        return min(max(k_indep, 1.0), float(k_dim))
+
+    # Reject extreme localized shock/contact outliers (`q > 5 * median(q)`) while keeping >99% of Gaussian bulk
+    q = e2.mean(dim=-1)
+    pos_q = q[w_valid > eps] if w_valid is not None and bool((w_valid > eps).any()) else q
+    med_q = float(torch.median(pos_q).item()) if pos_q.numel() > 0 else 0.0
+    bulk_m = q <= (5.0 * med_q + eps)
+    if w_valid is not None:
+        bulk_m = bulk_m & (w_valid > eps)
+    if int(bulk_m.sum().item()) < 8:
+        bulk_m = (w_valid > eps) if (w_valid is not None and int((w_valid > eps).sum().item()) >= 4) else torch.ones_like(q, dtype=torch.bool)
+
+    if w_valid is not None:
+        wb = w_valid[bulk_m]
+        wb_sum = float(wb.sum().item())
+        nw_b = (wb / wb_sum) if wb_sum > eps else torch.full((int(bulk_m.sum().item()),), 1.0 / max(1, int(bulk_m.sum().item())), device=e2.device)
+    else:
+        n_b = int(bulk_m.sum().item())
+        nw_b = torch.full((n_b,), 1.0 / max(1, n_b), device=e2.device, dtype=torch.float32)
+
+    k_cov = k_indep
+    if residuals is not None and k_dim <= 64:
+        r_flat = residuals.detach().float().reshape(-1, k_dim)
+        if r_flat.size(0) == n_samples:
+            rb = r_flat[bulk_m]
+            r_mean = (nw_b.unsqueeze(-1) * rb).sum(dim=0, keepdim=True)
+            rc = rb - r_mean
+            sig = (nw_b.unsqueeze(-1) * rc).t() @ rc
+            tr_sig = float(sig.trace().item())
+            if tr_sig > eps:
+                frob_sq = float((sig * sig).sum().item())
+                gamma = float((nw_b * nw_b).sum().item())
+                min_tr2 = (tr_sig * tr_sig) / float(k_dim)
+                tr_sig2 = max((frob_sq - gamma * tr_sig * tr_sig) / (1.0 + gamma), min_tr2)
+                k_cov = (tr_sig * tr_sig) / (tr_sig2 + eps)
+    else:
+        qb = q[bulk_m]
+        q_mean = float((nw_b * qb).sum().item())
+        if q_mean > eps:
+            q_diff = qb - q_mean
+            q_var = float((nw_b * (q_diff * q_diff)).sum().item())
+            if q_var > eps:
+                k_cov = (2.0 * q_mean * q_mean) / (q_var + eps)
+
+    return min(max(min(k_indep, k_cov), 1.0), float(k_dim))
 
 
 def calibrated_tau_eff(tau_refine: float, k_eff: float) -> float:
