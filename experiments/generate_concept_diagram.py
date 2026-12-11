@@ -351,7 +351,7 @@ def generate_diagram(out_path: Path | None = None, pdf_path: Path | None = None)
     _add_card(ax_b, 0.026, 0.172, 0.392, 0.316, facecolor="#eff6ff", edgecolor="#2563eb", lw=1.8, radius=0.025)
     ax_b.text(
         0.222,
-        0.452,
+        0.456,
         "$C^2$ Quintic Error Gate $g_d$",
         ha="center",
         va="center",
@@ -362,30 +362,47 @@ def generate_diagram(out_path: Path | None = None, pdf_path: Path | None = None)
     )
     ax_b.text(
         0.222,
-        0.392,
-        "$\\psi_{C^2}(t) = 6t^5 - 15t^4 + 10t^3$\n$\\chi^2_{K_{\\mathrm{eff}}}$ self-supervised BCE",
+        0.412,
+        "$\\psi_{C^2}(t) = 6t^5 - 15t^4 + 10t^3$   |   $\\chi^2_{K_{\\mathrm{eff}}}$ BCE",
         ha="center",
         va="center",
-        fontsize=7.15,
+        fontsize=7.0,
         color="#1e3a8a",
         zorder=6,
     )
 
-    # Embedded mini plot of C^2 quintic curve inside Gate card
-    inset_g = ax_b.inset_axes((0.060, 0.196, 0.336, 0.142), zorder=7)
-    zz = np.linspace(-1.0, 2.8, 200)
-    tt = np.clip(2.5 / (1.0 + np.exp(-zz)) - 1.25, 0.0, 1.0)
+    # Embedded mini plot contrasting C^2 quintic compact-support knots vs standard Sigmoid & Step
+    inset_g = ax_b.inset_axes((0.056, 0.210, 0.344, 0.174), zorder=7)
+    ln9 = float(np.log(9.0))
+    zz = np.linspace(-2.25, 3.45, 300)
+    sig = 1.0 / (1.0 + np.exp(-zz))
+    tt = np.clip(2.5 * sig - 1.25, 0.0, 1.0)
     gg = (tt ** 3) * (10.0 - 15.0 * tt + 6.0 * (tt ** 2))
-    inset_g.axvspan(-1.0, 0.0, color="#dbeafe", alpha=0.75)
-    inset_g.plot(zz, (zz > 0).astype(float), ":", color="#dc2626", lw=1.15)
-    inset_g.plot(zz, gg, "-", color="#1d4ed8", lw=2.1)
-    inset_g.text(-0.52, 0.48, "$g_d = 0$\n(Skip!)", ha="center", va="center", fontsize=6.4, fontweight="bold", color="#1e40af")
-    inset_g.text(1.75, 0.42, "$C^2$ Smooth\n$g'=g''=0$", ha="center", va="center", fontsize=6.2, color="#0f172a")
-    inset_g.set_xlim(-1.0, 2.8)
-    inset_g.set_ylim(-0.12, 1.15)
-    inset_g.set_xticks([])
+
+    inset_g.axvspan(-2.25, 0.0, color="#dbeafe", alpha=0.72)
+    inset_g.axvline(0.0, color="#94a3b8", ls="--", lw=0.8, alpha=0.7)
+    inset_g.axvline(ln9, color="#94a3b8", ls="--", lw=0.8, alpha=0.7)
+    inset_g.axhline(0.0, color="#cbd5e1", lw=0.7, zorder=1)
+
+    # 1. Hard step (discontinuous derivative at z=0)
+    inset_g.plot(zz, (zz > 0).astype(float), ":", color="#dc2626", lw=1.1, alpha=0.85, zorder=2)
+    # 2. Standard Sigmoid sigma(z) > 0 everywhere (never hits 0 -> cannot skip FLOPs!)
+    inset_g.plot(zz, sig, "--", color="#d97706", lw=1.65, zorder=3)
+    # 3. C^2 Quintic Gate: exact flat 0 for z <= 0, exact flat 1 for z >= ln 9, C^2 knots at 0 and ln 9
+    inset_g.plot(zz, gg, "-", color="#1d4ed8", lw=2.35, zorder=4)
+    inset_g.plot([0.0, ln9], [0.0, 1.0], "o", color="#1d4ed8", markeredgecolor="#ffffff", markeredgewidth=0.7, markersize=4.8, zorder=5)
+
+    inset_g.text(-1.14, 0.68, "Sigmoid $\\sigma(z)>0$\n(no skip)", ha="center", va="center", fontsize=5.85, fontweight="bold", color="#b45309")
+    inset_g.text(-1.14, -0.155, "$g_d \\equiv 0$ (Skip!)", ha="center", va="center", fontsize=6.0, fontweight="bold", color="#1e40af")
+    inset_g.text(2.15, 0.30, "$C^2$ knots ($\\bullet$)\n$g'=g''=0$", ha="center", va="center", fontsize=5.9, color="#0f172a")
+
+    inset_g.set_xlim(-2.25, 3.45)
+    inset_g.set_ylim(-0.28, 1.16)
+    inset_g.set_xticks([0.0, ln9])
+    inset_g.set_xticklabels(["$0$", "$\\ln 9$"], fontsize=6.0, color="#1e293b")
     inset_g.set_yticks([0, 1])
-    inset_g.tick_params(labelsize=6.2)
+    inset_g.tick_params(axis="y", labelsize=6.0, pad=1.5)
+    inset_g.tick_params(axis="x", labelsize=6.0, pad=1.2, length=2.2)
     for sp in inset_g.spines.values():
         sp.set_edgecolor("#93c5fd")
 
